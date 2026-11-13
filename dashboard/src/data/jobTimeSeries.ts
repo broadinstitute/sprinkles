@@ -1,10 +1,4 @@
-import type {
-  AnyEvent,
-  AnyTaskEvent,
-  TaskStateUpdateEvent,
-  JobSummaryHistoryEntry,
-} from "../types";
-import { getJobTaskCount } from "./events";
+import type { JobSummaryHistoryEntry } from "../types";
 
 function formatTime(ms: number): string {
   return new Date(ms).toLocaleTimeString("en-US", {
@@ -20,6 +14,7 @@ export interface CountPoint {
   running: number;
 }
 
+// Number of tasks that completed during the one grid step ending at `time`.
 export interface RatePoint {
   time: number;
   label: string;
@@ -28,177 +23,90 @@ export interface RatePoint {
   failed: number;
 }
 
-type TaskState = "pending" | "running" | "done";
+const MIN_STEP_MS = 5_000;
+const MAX_SAMPLES = 1000;
+const ACTIVE_STATES = new Set(["claimed", "running", "writing"]);
 
-const NUM_BUCKETS = 60;
-
-export function computeJobTimeSeries(
-  events: AnyEvent[],
-  jobId: string,
-  maxTimeMs?: number
-): { counts: CountPoint[]; rates: RatePoint[] } {
-  const allJobEvents = events
-    .filter((e) => "job_id" in e && (e as AnyTaskEvent).job_id === jobId)
-    .sort((a, b) => a.timestamp.localeCompare(b.timestamp)) as AnyTaskEvent[];
-
-  if (allJobEvents.length === 0) return { counts: [], rates: [] };
-
-  const totalTasks = getJobTaskCount(events, jobId);
-
-  const minTime = new Date(allJobEvents[0].timestamp).getTime();
-  const maxTime = Math.max(
-    new Date(allJobEvents[allJobEvents.length - 1].timestamp).getTime(),
-    maxTimeMs ?? 0
-  );
-
-  if (maxTime <= minTime) return { counts: [], rates: [] };
-
-  const bucketSize = (maxTime - minTime) / NUM_BUCKETS;
-  const bucketSizeMin = bucketSize / 60_000;
-
-  interface Transition {
-    time: number;
-    taskId: string;
-    newState: TaskState;
-  }
-  const transitions: Transition[] = [];
-
-  for (const event of allJobEvents) {
-    if (event.type !== "task_state_update") continue;
-    const tsu = event as TaskStateUpdateEvent;
-    const t = new Date(event.timestamp).getTime();
-    if (
-      tsu.new_state === "claimed" ||
-      tsu.new_state === "running" ||
-      tsu.new_state === "writing"
-    ) {
-      transitions.push({ time: t, taskId: tsu.task_id, newState: "running" });
-    } else if (
-      tsu.new_state === "success" ||
-      tsu.new_state === "error" ||
-      tsu.new_state === "failed" ||
-      tsu.new_state === "killed"
-    ) {
-      transitions.push({ time: t, taskId: tsu.task_id, newState: "done" });
-    } else if (tsu.old_state !== "pending" && tsu.new_state === "pending") {
-      transitions.push({ time: t, taskId: tsu.task_id, newState: "pending" });
-    }
-  }
-  transitions.sort((a, b) => a.time - b.time);
-
-  const taskState = new Map<string, TaskState>();
-  let transIdx = 0;
-  const counts: CountPoint[] = [];
-
-  for (let i = 0; i <= NUM_BUCKETS; i++) {
-    const t = minTime + i * bucketSize;
-    while (transIdx < transitions.length && transitions[transIdx].time <= t) {
-      taskState.set(
-        transitions[transIdx].taskId,
-        transitions[transIdx].newState
-      );
-      transIdx++;
-    }
-    let pending = totalTasks - taskState.size;
-    let running = 0;
-    for (const s of taskState.values()) {
-      if (s === "pending") pending++;
-      else if (s === "running") running++;
-    }
-    counts.push({ time: t, label: formatTime(t), pending, running });
-  }
-
-  const rates: RatePoint[] = Array.from({ length: NUM_BUCKETS }, (_, i) => ({
-    time: minTime + (i + 0.5) * bucketSize,
-    label: formatTime(minTime + (i + 0.5) * bucketSize),
-    completedSuccess: 0,
-    completedError: 0,
-    failed: 0,
-  }));
-
-  for (const event of allJobEvents) {
-    if (event.type !== "task_state_update") continue;
-    const tsu = event as TaskStateUpdateEvent;
-    const t = new Date(event.timestamp).getTime();
-    const bi = Math.min(
-      Math.floor((t - minTime) / bucketSize),
-      NUM_BUCKETS - 1
-    );
-    if (tsu.new_state === "success") {
-      rates[bi].completedSuccess += 1 / bucketSizeMin;
-    } else if (tsu.new_state === "error") {
-      rates[bi].completedError += 1 / bucketSizeMin;
-    } else if (tsu.new_state === "failed" || tsu.new_state === "killed") {
-      rates[bi].failed += 1 / bucketSizeMin;
-    }
-  }
-
-  for (const r of rates) {
-    r.completedSuccess = Math.round(r.completedSuccess * 100) / 100;
-    r.completedError = Math.round(r.completedError * 100) / 100;
-    r.failed = Math.round(r.failed * 100) / 100;
-  }
-
-  return { counts, rates };
+interface Snapshot {
+  time: number;
+  pending: number;
+  running: number;
+  success: number;
+  error: number;
+  failed: number;
 }
 
-// Derives the same CountPoint/RatePoint series from JobSummaryHistory snapshots
-// instead of raw events. Each snapshot is a point-in-time state breakdown.
+function toSnapshot(h: JobSummaryHistoryEntry): Snapshot {
+  const s: Snapshot = {
+    time: new Date(h.timestamp).getTime(),
+    pending: 0,
+    running: 0,
+    success: 0,
+    error: 0,
+    failed: 0,
+  };
+  for (const tc of h.tasks) {
+    if (tc.state === "pending") s.pending += tc.count;
+    else if (ACTIVE_STATES.has(tc.state)) s.running += tc.count;
+    else if (tc.state === "success") s.success += tc.count;
+    else if (tc.state === "error") s.error += tc.count;
+    else if (tc.state === "failed" || tc.state === "killed")
+      s.failed += tc.count;
+  }
+  return s;
+}
+
+const round2 = (x: number) => Math.round(x * 100) / 100;
+
+// Derives CountPoint/RatePoint series from JobSummaryHistory snapshots,
+// resampled onto a uniform grid (5s, or range/1000 if larger). Snapshots are
+// written at irregular intervals, so each grid time uses the most recent
+// snapshot at or before it. Each rate point is the difference in cumulative
+// completed counts between consecutive grid times (tasks completed in that
+// step), so completions show up in the step in which a snapshot first saw them.
 export function computeTimeSeriesFromHistory(
   history: JobSummaryHistoryEntry[]
 ): { counts: CountPoint[]; rates: RatePoint[] } {
   if (history.length === 0) return { counts: [], rates: [] };
 
-  const activeStates = new Set(["claimed", "running", "writing"]);
-  const doneStates = new Set(["success", "error", "failed", "killed"]);
+  const snaps = history.map(toSnapshot).sort((a, b) => a.time - b.time);
+  const start = snaps[0].time;
+  const end = snaps[snaps.length - 1].time;
+  // At least 5s per step, and coarser for long ranges so there are at most
+  // ~MAX_SAMPLES points.
+  const stepMs = Math.max(MIN_STEP_MS, (end - start) / MAX_SAMPLES);
 
-  const counts: CountPoint[] = history.map((h) => {
-    const t = new Date(h.timestamp).getTime();
-    let pending = 0;
-    let running = 0;
-    for (const tc of h.tasks) {
-      if (tc.state === "pending") pending += tc.count;
-      else if (activeStates.has(tc.state)) running += tc.count;
-    }
-    return { time: t, label: formatTime(t), pending, running };
-  });
-
+  const counts: CountPoint[] = [];
   const rates: RatePoint[] = [];
-  for (let i = 1; i < history.length; i++) {
-    const prev = history[i - 1];
-    const curr = history[i];
-    const dt =
-      (new Date(curr.timestamp).getTime() -
-        new Date(prev.timestamp).getTime()) /
-      60_000;
-    if (dt <= 0) continue;
 
-    const prevDone = new Map<string, number>();
-    for (const tc of prev.tasks) {
-      if (doneStates.has(tc.state)) prevDone.set(tc.state, tc.count);
-    }
-    let deltaSuccess = 0;
-    let deltaError = 0;
-    let deltaFailed = 0;
-    for (const tc of curr.tasks) {
-      const delta = tc.count - (prevDone.get(tc.state) ?? 0);
-      if (delta <= 0) continue;
-      if (tc.state === "success") deltaSuccess += delta;
-      else if (tc.state === "error") deltaError += delta;
-      else if (tc.state === "failed" || tc.state === "killed")
-        deltaFailed += delta;
-    }
-    const t =
-      (new Date(prev.timestamp).getTime() +
-        new Date(curr.timestamp).getTime()) /
-      2;
-    rates.push({
-      time: t,
-      label: formatTime(t),
-      completedSuccess: Math.round((deltaSuccess / dt) * 100) / 100,
-      completedError: Math.round((deltaError / dt) * 100) / 100,
-      failed: Math.round((deltaFailed / dt) * 100) / 100,
+  let idx = 0; // last snapshot with time <= t
+  let prev: { success: number; error: number; failed: number } | null = null;
+
+  for (let t = start; ; t += stepMs) {
+    const tt = Math.min(t, end);
+    while (idx + 1 < snaps.length && snaps[idx + 1].time <= tt) idx++;
+    const a = snaps[idx];
+
+    counts.push({
+      time: tt,
+      label: formatTime(tt),
+      pending: a.pending,
+      running: a.running,
     });
+
+    const cum = { success: a.success, error: a.error, failed: a.failed };
+    if (prev) {
+      rates.push({
+        time: tt,
+        label: formatTime(tt),
+        completedSuccess: round2(Math.max(0, cum.success - prev.success)),
+        completedError: round2(Math.max(0, cum.error - prev.error)),
+        failed: round2(Math.max(0, cum.failed - prev.failed)),
+      });
+    }
+    prev = cum;
+
+    if (t >= end) break;
   }
 
   return { counts, rates };

@@ -742,8 +742,8 @@ export default function JobDetail() {
                   <div style={{ height: "1.25rem" }} />
                   <MultiLineChart
                     data={rates}
-                    title="Completion Rate"
-                    yLabel="tasks/min"
+                    title="Completions"
+                    yLabel="tasks"
                     xDomain={xDomain}
                     series={[
                       {
