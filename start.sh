@@ -39,6 +39,7 @@ procs:
   # same way it's deployed. Run "dev monitor" / "dev dashboard-backend"
   # separately if you need to restart just one of them.
   serve:
+#    cmd: ["${SPRINKLES}", "serve", "--no-monitor", "--project", "${PROJECT}", "--verbose"]
     cmd: ["${SPRINKLES}", "serve", "--project", "${PROJECT}", "--verbose"]
     log: "monitor.log"
   frontend:
