@@ -235,6 +235,33 @@ func TestClusterReconciler_Anomaly1_ExactVMCount_NoTermination(t *testing.T) {
 	assert.Empty(t, w.BatchAPI.TerminatedVMs)
 }
 
+func TestClusterReconciler_RecordsExitedVMCount(t *testing.T) {
+	w := newWorld()
+	w.Pools.AddActive(defaultPool("pool-1"))
+
+	runningSince := epoch
+	w.Batches.Add(&BatchAPIRequest{
+		BatchID:         "b1",
+		JobID:           "job-1",
+		WorkpoolID:      "pool-1",
+		ExpectedVMCount: 3,
+		Status:          BatchStatusStarted,
+		RunningSince:    &runningSince,
+	})
+	w.BatchAPI.AddJob("job-1", "b1", "pool-1", 1, BatchJobStatusRunning)
+	// Three workers registered: one running, one stopped cleanly, one zombie.
+	w.Workers.Add(&Worker{WorkerID: "w0", BatchID: "b1", InstanceName: vmName("b1", 0), Status: "started", HeartbeatExpiry: epoch.Add(time.Hour)})
+	w.Workers.Add(&Worker{WorkerID: "w1", BatchID: "b1", InstanceName: "vm-gone-1", Status: "stopped", HeartbeatExpiry: epoch.Add(time.Hour)})
+	w.Workers.Add(&Worker{WorkerID: "w2", BatchID: "b1", InstanceName: "vm-gone-2", Status: "zombie", HeartbeatExpiry: epoch.Add(time.Hour)})
+
+	require.NoError(t, w.A.runClusterReconciler(context.Background()))
+
+	b := w.Batches.MustGet("b1")
+	assert.Equal(t, 2, b.ExitedVMCount)
+	assert.Equal(t, 3, b.ExpectedVMCount, "ExpectedVMCount must not be lowered")
+	assert.Equal(t, BatchStatusStarted, b.Status)
+}
+
 // ---- Anomaly 2: startup failure ----
 
 func TestClusterReconciler_Anomaly2_BeforeGracePeriod_NoAction(t *testing.T) {

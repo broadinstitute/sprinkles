@@ -126,7 +126,25 @@ func (a *Monitor) reconcileVMs(ctx context.Context, ws *WorkPoolWithState, batch
 	}
 	// RegisteredWorkerCount is derived from actual Worker records — it's the
 	// monitor's job to compute and persist it, not the worker's.
+	prevRegistered, prevExited := batch.RegisteredWorkerCount, batch.ExitedVMCount
 	batch.RegisteredWorkerCount = len(workers)
+
+	// Workers that have shut down cleanly ("stopped") or been declared dead
+	// ("zombie") are no longer supplying capacity. Provisioning subtracts them from
+	// ExpectedVMCount so replacements can be requested while the batch's remaining
+	// VMs are still running.
+	exited := 0
+	for _, w := range workers {
+		if w.Status == "stopped" || w.Status == "zombie" {
+			exited++
+		}
+	}
+	batch.ExitedVMCount = exited
+	if batch.RegisteredWorkerCount != prevRegistered || batch.ExitedVMCount != prevExited {
+		if err := a.batches.Save(ctx, batch); err != nil {
+			return fmt.Errorf("save batch (worker counts): %w", err)
+		}
+	}
 
 	// Anomaly 1: more VMs than expected — serious bug, abort immediately.
 	if len(gcpVMs) > batch.ExpectedVMCount {

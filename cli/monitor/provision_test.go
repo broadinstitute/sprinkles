@@ -131,6 +131,29 @@ func TestProvision_DemandMetByRequestedVMs_NoBatchCreated(t *testing.T) {
 	assert.Empty(t, w.BatchAPI.CreatedJobs)
 }
 
+func TestProvision_ExitedWorkersNotCountedAsRequested(t *testing.T) {
+	w := newWorld()
+	pool := defaultPool("pool-1")
+	w.Pools.AddActive(pool)
+	// Second job: 5 pending tasks. The first job's batch asked for 5 VMs, but 4 have
+	// exited and one lingers, keeping the batch Started.
+	for i := 0; i < 5; i++ {
+		w.Tasks.Add(&Task{TaskID: taskID(i), WorkpoolID: "pool-1", Status: TaskStatusPending})
+	}
+	w.Batches.Add(&BatchAPIRequest{
+		BatchID:         "existing-batch",
+		WorkpoolID:      "pool-1",
+		ExpectedVMCount: 5,
+		ExitedVMCount:   4,
+		Status:          BatchStatusStarted,
+	})
+
+	err := w.A.runProvisioningPoll(context.Background())
+	require.NoError(t, err)
+	require.Len(t, w.BatchAPI.CreatedJobs, 1)
+	assert.Equal(t, 4, w.BatchAPI.CreatedJobs[0].VMCount)
+}
+
 func TestProvision_CreatesBatchForDemand(t *testing.T) {
 	w := newWorld()
 	pool := defaultPool("pool-1")

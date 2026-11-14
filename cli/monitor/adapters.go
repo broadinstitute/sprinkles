@@ -281,6 +281,7 @@ type firestoreBatchRequest struct {
 	Expiry                time.Time  `firestore:"expiry"`
 	RunningSince          *time.Time `firestore:"running_since"`
 	RegisteredWorkerCount int        `firestore:"registered_worker_count"`
+	ExitedVMCount         int        `firestore:"exited_vm_count"`
 	Status                string     `firestore:"status"`
 	Unhealthy             bool       `firestore:"unhealthy"`
 	TerminationReason     string     `firestore:"termination_reason"`
@@ -299,6 +300,7 @@ func toBatchRequest(f *firestoreBatchRequest) *BatchAPIRequest {
 		Expiry:                f.Expiry,
 		RunningSince:          f.RunningSince,
 		RegisteredWorkerCount: f.RegisteredWorkerCount,
+		ExitedVMCount:         f.ExitedVMCount,
 		Status:                BatchStatus(f.Status),
 		Unhealthy:             f.Unhealthy,
 		TerminationReason:     f.TerminationReason,
@@ -318,6 +320,7 @@ func fromBatchRequest(b *BatchAPIRequest) *firestoreBatchRequest {
 		Expiry:                b.Expiry,
 		RunningSince:          b.RunningSince,
 		RegisteredWorkerCount: b.RegisteredWorkerCount,
+		ExitedVMCount:         b.ExitedVMCount,
 		Status:                string(b.Status),
 		Unhealthy:             b.Unhealthy,
 		TerminationReason:     b.TerminationReason,

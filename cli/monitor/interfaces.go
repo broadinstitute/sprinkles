@@ -156,6 +156,12 @@ type BatchAPIRequest struct {
 	Expiry                time.Time
 	RunningSince          *time.Time // nil until the job first reaches RUNNING
 	RegisteredWorkerCount int        // monotonic; incremented at worker registration, never decremented
+	// ExitedVMCount is how many of the batch's workers have status "stopped" or
+	// "zombie" (clean exit, or crashed/preempted). Recomputed by the cluster
+	// reconciler each pass. ExpectedVMCount - ExitedVMCount is the
+	// number of VMs this batch can still supply, which is what provisioning counts.
+	// ExpectedVMCount itself is never lowered: the over-provisioning check relies on it.
+	ExitedVMCount int
 	Status                BatchStatus
 	Unhealthy             bool    // sticky; never cleared; independent of Status
 	TerminationReason     string  // populated when Status == BatchStatusTerminated; explains why the monitor killed the job

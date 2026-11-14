@@ -83,7 +83,10 @@ func (a *Monitor) runProvisioningPollForWorkpool(ctx context.Context, ws *WorkPo
 
 	// Count VMs already requested (pending or started) rather than live workers.
 	// Workers take time to start, so counting heartbeats would trigger double-provisioning
-	// while the first batch is still coming up.
+	// while the first batch is still coming up. Workers known to have exited
+	// (ExitedVMCount) are subtracted: a batch stays "started" until its last VM
+	// finishes, and without this a lingering worker would make the whole batch
+	// look like it still supplies its original VM count, blocking new requests.
 	activeBatches, err := a.batches.ListByWorkpool(ctx, pool.WorkpoolID, []BatchStatus{
 		BatchStatusPending, BatchStatusStarted,
 	})
@@ -92,7 +95,7 @@ func (a *Monitor) runProvisioningPollForWorkpool(ctx context.Context, ws *WorkPo
 	}
 	requestedCount := 0
 	for _, b := range activeBatches {
-		requestedCount += b.ExpectedVMCount
+		requestedCount += max(0, b.ExpectedVMCount-b.ExitedVMCount)
 	}
 
 	target := min(pool.MaxWorkerCount, demand)
