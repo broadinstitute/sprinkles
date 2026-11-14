@@ -769,7 +769,7 @@ function TerminateWorkpoolButton({
   };
 
   return (
-    <div style={{ marginTop: 4, marginBottom: 8 }}>
+    <div>
       <button
         onClick={terminate}
         disabled={busy}
@@ -841,115 +841,131 @@ function WorkPoolPropertiesPanel({
   };
 
   return (
-    <div
-      style={{
-        width: 300,
-        flexShrink: 0,
-        background: "#f8f9fa",
-        border: "1px solid #e0e0e0",
-        borderRadius: 8,
-        padding: "0.75rem 1rem",
-      }}
-    >
-      <SectionHeader>Status</SectionHeader>
-      <DetailRow
-        label="status"
-        value={
-          <StatusBadge status={detail.state || "—"} colorMap={statusColorMap} />
-        }
-      />
-      {detail.state === "halted" && (
-        <ResetHaltedButton
-          workpoolId={workpoolId}
-          onWorkpoolUpdated={onWorkpoolUpdated}
-        />
-      )}
+    <div style={{ width: 300, flexShrink: 0 }}>
       {detail.state !== "idle" && (
-        <TerminateWorkpoolButton
+        <div
+          style={{
+            background: "#f8f9fa",
+            border: "1px solid #e0e0e0",
+            borderRadius: 8,
+            padding: "0.5rem 1rem",
+            marginBottom: "1rem",
+          }}
+        >
+          <TerminateWorkpoolButton
+            workpoolId={workpoolId}
+            onWorkpoolUpdated={onWorkpoolUpdated}
+          />
+        </div>
+      )}
+      <div
+        style={{
+          background: "#f8f9fa",
+          border: "1px solid #e0e0e0",
+          borderRadius: 8,
+          padding: "0.75rem 1rem",
+        }}
+      >
+        <SectionHeader>Status</SectionHeader>
+        <DetailRow
+          label="status"
+          value={
+            <StatusBadge
+              status={detail.state || "—"}
+              colorMap={statusColorMap}
+            />
+          }
+        />
+        {detail.state === "halted" && (
+          <ResetHaltedButton
+            workpoolId={workpoolId}
+            onWorkpoolUpdated={onWorkpoolUpdated}
+          />
+        )}
+        {detail.state_message && (
+          <DetailRow label="message" value={detail.state_message} />
+        )}
+        <DetailRow label="incidents" value={detail.incident_count} />
+        {detail.last_incident_at && (
+          <DetailRow
+            label="last incident"
+            value={new Date(detail.last_incident_at).toLocaleString()}
+          />
+        )}
+
+        <SectionHeader>Configuration</SectionHeader>
+        <DetailRow
+          label="project"
+          value={
+            detail.project_id || (
+              // Empty means the workpool never overrode it, so its VMs run in
+              // whichever project the backend was started with.
+              <span style={{ color: "#999" }}>backend default</span>
+            )
+          }
+        />
+        <DetailRow
+          label="service account"
+          value={detail.service_account || dash}
+        />
+        <DetailRow label="machine type" value={detail.machine_type || dash} />
+        <DetailRow label="region" value={detail.region || dash} />
+        <DetailRow
+          label="zones"
+          value={detail.zones?.length ? detail.zones.join(", ") : dash}
+        />
+        <DetailRow label="root dir" value={detail.root_dir || dash} />
+        <DetailRow
+          label="provision mode"
+          value={detail.provision_mode || dash}
+        />
+
+        {detail.resources?.length > 0 && (
+          <>
+            <SectionHeader>Resources</SectionHeader>
+            {detail.resources.map((r) => (
+              <DetailRow key={r.name} label={r.name} value={r.value} />
+            ))}
+          </>
+        )}
+
+        {detail.empty_volumes?.length > 0 && (
+          <>
+            <SectionHeader>Volumes</SectionHeader>
+            {detail.empty_volumes.map((v, i) => (
+              <DetailRow
+                key={i}
+                label={v.mount_point}
+                value={`${v.type} · ${v.size_in_gb} GB`}
+              />
+            ))}
+          </>
+        )}
+
+        {detail.accelerators?.length > 0 && (
+          <>
+            <SectionHeader>GPU</SectionHeader>
+            {detail.accelerators.map((a, i) => (
+              <DetailRow key={i} label={a.type} value={`× ${a.count}`} />
+            ))}
+          </>
+        )}
+
+        {detail.labels?.length > 0 && (
+          <>
+            <SectionHeader>Labels</SectionHeader>
+            {detail.labels.map((l) => (
+              <DetailRow key={l.name} label={l.name} value={l.value} />
+            ))}
+          </>
+        )}
+
+        <ProvisioningSection
           workpoolId={workpoolId}
+          detail={detail}
           onWorkpoolUpdated={onWorkpoolUpdated}
         />
-      )}
-      {detail.state_message && (
-        <DetailRow label="message" value={detail.state_message} />
-      )}
-      <DetailRow label="incidents" value={detail.incident_count} />
-      {detail.last_incident_at && (
-        <DetailRow
-          label="last incident"
-          value={new Date(detail.last_incident_at).toLocaleString()}
-        />
-      )}
-
-      <SectionHeader>Configuration</SectionHeader>
-      <DetailRow
-        label="project"
-        value={
-          detail.project_id || (
-            // Empty means the workpool never overrode it, so its VMs run in
-            // whichever project the backend was started with.
-            <span style={{ color: "#999" }}>backend default</span>
-          )
-        }
-      />
-      <DetailRow
-        label="service account"
-        value={detail.service_account || dash}
-      />
-      <DetailRow label="machine type" value={detail.machine_type || dash} />
-      <DetailRow label="region" value={detail.region || dash} />
-      <DetailRow
-        label="zones"
-        value={detail.zones?.length ? detail.zones.join(", ") : dash}
-      />
-      <DetailRow label="root dir" value={detail.root_dir || dash} />
-      <DetailRow label="provision mode" value={detail.provision_mode || dash} />
-
-      {detail.resources?.length > 0 && (
-        <>
-          <SectionHeader>Resources</SectionHeader>
-          {detail.resources.map((r) => (
-            <DetailRow key={r.name} label={r.name} value={r.value} />
-          ))}
-        </>
-      )}
-
-      {detail.empty_volumes?.length > 0 && (
-        <>
-          <SectionHeader>Volumes</SectionHeader>
-          {detail.empty_volumes.map((v, i) => (
-            <DetailRow
-              key={i}
-              label={v.mount_point}
-              value={`${v.type} · ${v.size_in_gb} GB`}
-            />
-          ))}
-        </>
-      )}
-
-      {detail.accelerators?.length > 0 && (
-        <>
-          <SectionHeader>GPU</SectionHeader>
-          {detail.accelerators.map((a, i) => (
-            <DetailRow key={i} label={a.type} value={`× ${a.count}`} />
-          ))}
-        </>
-      )}
-
-      {detail.labels?.length > 0 && (
-        <>
-          <SectionHeader>Labels</SectionHeader>
-          {detail.labels.map((l) => (
-            <DetailRow key={l.name} label={l.name} value={l.value} />
-          ))}
-        </>
-      )}
-
-      <ProvisioningSection
-        workpoolId={workpoolId}
-        detail={detail}
-        onWorkpoolUpdated={onWorkpoolUpdated}
-      />
+      </div>
     </div>
   );
 }

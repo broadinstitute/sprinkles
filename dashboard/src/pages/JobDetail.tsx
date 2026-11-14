@@ -44,11 +44,9 @@ const HIDDEN_LABEL_KEYS = new Set([
 
 const MONO = "'IBM Plex Mono', monospace";
 
-// Max number of example failed tasks linked from the failure banner.
-const MAX_FAILURE_EXAMPLES = 5;
-
-// Max number of in-flight tasks linked from the running-tasks banner.
-const MAX_RUNNING_EXAMPLES = 5;
+// Max number of example tasks linked from the failure, running and success
+// banners.
+const MAX_EXAMPLES = 5;
 
 function DetailRow({
   label,
@@ -219,7 +217,7 @@ function StatusBadge({ status }: { status: TaskStatus }) {
 
 // Banner shown when at least one task completed with an error (task state
 // "error" specifically -- distinct from "failed"/"killed"), linking to the
-// log tab for up to MAX_FAILURE_EXAMPLES of them so the failure output can be
+// log tab for up to MAX_EXAMPLES of them so the failure output can be
 // inspected quickly without hunting through the Tasks tab.
 function FailureBanner({
   jobId,
@@ -270,7 +268,7 @@ function FailureBanner({
 }
 
 // Banner shown while tasks are in flight (claimed/running/writing), linking
-// to the log tab for up to MAX_RUNNING_EXAMPLES of them so live output can be
+// to the log tab for up to MAX_EXAMPLES of them so live output can be
 // inspected without hunting through the Tasks tab.
 function RunningBanner({
   jobId,
@@ -300,9 +298,9 @@ function RunningBanner({
       }}
     >
       <span style={{ fontWeight: 700 }}>
-        ▶ {runningCount} task{runningCount !== 1 ? "s" : ""} in progress.
+        {runningCount} task{runningCount !== 1 ? "s" : ""} in progress.
       </span>
-      <span style={{ color: "#555" }}>Output of running tasks:</span>
+      <span style={{ color: "#555" }}>Jump to output of running tasks:</span>
       {runningTasks.map((t, i) => (
         <span key={t.taskId}>
           <Link
@@ -316,6 +314,50 @@ function RunningBanner({
           )}
         </span>
       ))}
+    </div>
+  );
+}
+
+// Banner shown once every task in the job has succeeded, linking to the log
+// tab for up to MAX_EXAMPLES of them.
+function SuccessBanner({
+  jobId,
+  tasks,
+}: {
+  jobId: string;
+  tasks: { taskId: string; taskIndex: number }[];
+}) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "baseline",
+        flexWrap: "wrap",
+        gap: 6,
+        padding: "9px 14px",
+        marginBottom: "1rem",
+        background: STATUS_COLORS.success.bg,
+        border: "1.5px solid #a5d6a7",
+        borderRadius: 6,
+        fontSize: "0.8rem",
+        fontFamily: MONO,
+        color: STATUS_COLORS.success.text,
+      }}
+    >
+      <span style={{ fontWeight: 700 }}>✓ Successfully complete.</span>
+      <span style={{ color: "#555" }}>Jump to output from</span>
+      {tasks.map((t, i) => (
+        <span key={t.taskId}>
+          <Link
+            to={`/jobs/${jobId}/tasks/${t.taskId}/log`}
+            style={{ color: "#1565c0", textDecoration: "none" }}
+          >
+            task {t.taskIndex}
+          </Link>
+          {i < tasks.length - 1 && <span style={{ color: "#aaa" }}>, </span>}
+        </span>
+      ))}
+      <span style={{ color: "#555" }}>…</span>
     </div>
   );
 }
@@ -443,13 +485,30 @@ function RetryJobButton({ jobId }: { jobId: string }) {
   };
 
   return (
-    <div style={{ marginTop: 10, fontSize: "0.8rem" }}>
+    <div style={{ fontSize: "0.8rem" }}>
       <button onClick={retry} disabled={busy}>
         {busy ? "Retrying…" : "Retry failed tasks"}
       </button>
       {message && (
         <span style={{ marginLeft: 10, color: "#555" }}>{message}</span>
       )}
+    </div>
+  );
+}
+
+function SectionLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <div
+      style={{
+        fontSize: "0.75rem",
+        fontWeight: 700,
+        color: "#555",
+        textTransform: "uppercase",
+        letterSpacing: "0.05em",
+        marginBottom: 4,
+      }}
+    >
+      {children}
     </div>
   );
 }
@@ -634,38 +693,23 @@ export default function JobDetail() {
         <div style={{ marginTop: 4, fontSize: "0.8rem", color: "#999" }}>
           {jobId}
         </div>
-        {isDeletedJob ? (
-          <div
-            style={{
-              marginTop: 10,
-              padding: "6px 10px",
-              display: "inline-block",
-              border: "1px solid #ef9a9a",
-              borderRadius: 4,
-              background: "#ffebee",
-              color: "#b71c1c",
-              fontSize: "0.8rem",
-            }}
-          >
-            This job has been deleted. It no longer appears in the job list and
-            cannot be retried.
-          </div>
-        ) : (
-          <RetryJobButton jobId={jobId} />
-        )}
       </div>
 
       <FailureBanner
         jobId={jobId}
-        failedTasks={erroredTasks.slice(0, MAX_FAILURE_EXAMPLES)}
+        failedTasks={erroredTasks.slice(0, MAX_EXAMPLES)}
         failedCount={erroredTasks.length}
       />
 
       <RunningBanner
         jobId={jobId}
-        runningTasks={inFlightTasks.slice(0, MAX_RUNNING_EXAMPLES)}
+        runningTasks={inFlightTasks.slice(0, MAX_EXAMPLES)}
         runningCount={inFlightTasks.length}
       />
+
+      {totalTasks > 0 && (statusCounts.success ?? 0) === totalTasks && (
+        <SuccessBanner jobId={jobId} tasks={tasks.slice(0, MAX_EXAMPLES)} />
+      )}
 
       <TabBar tabs={jobTabs} />
 
@@ -697,21 +741,53 @@ export default function JobDetail() {
                 gap: "1rem",
               }}
             >
-              <JobDetailsPanel
-                jobDetail={jobId ? jobCache[jobId] : undefined}
-                statusCounts={statusCounts}
-                statusOrder={statusOrder}
-                ratePerMin={ratePerMin}
-                etaDate={etaDate}
-                totalTasks={totalTasks}
-                doneTasks={doneTasks}
-              />
-              {workpoolInfo && (
-                <WorkPoolSummaryCard
-                  info={workpoolInfo}
-                  activeWorkerCount={activeWorkerCount}
-                  jobCount={workpoolJobCount}
+              {isDeletedJob ? (
+                <div
+                  style={{
+                    padding: "6px 10px",
+                    border: "1px solid #ef9a9a",
+                    borderRadius: 4,
+                    background: "#ffebee",
+                    color: "#b71c1c",
+                    fontSize: "0.8rem",
+                  }}
+                >
+                  This job has been deleted. It no longer appears in the job
+                  list and cannot be retried.
+                </div>
+              ) : (
+                <div
+                  style={{
+                    background: "#f8f9fa",
+                    border: "1px solid #e0e0e0",
+                    borderRadius: 8,
+                    padding: "0.5rem 1rem",
+                  }}
+                >
+                  <RetryJobButton jobId={jobId} />
+                </div>
+              )}
+              <div>
+                <SectionLabel>Job properties</SectionLabel>
+                <JobDetailsPanel
+                  jobDetail={jobId ? jobCache[jobId] : undefined}
+                  statusCounts={statusCounts}
+                  statusOrder={statusOrder}
+                  ratePerMin={ratePerMin}
+                  etaDate={etaDate}
+                  totalTasks={totalTasks}
+                  doneTasks={doneTasks}
                 />
+              </div>
+              {workpoolInfo && (
+                <div>
+                  <SectionLabel>Workpool</SectionLabel>
+                  <WorkPoolSummaryCard
+                    info={workpoolInfo}
+                    activeWorkerCount={activeWorkerCount}
+                    jobCount={workpoolJobCount}
+                  />
+                </div>
               )}
             </div>
 
