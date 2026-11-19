@@ -55,21 +55,61 @@ function DetailRow({
   label: string;
   value: React.ReactNode;
 }) {
+  // Long string values are clamped to a few lines; clicking toggles expansion.
+  const [expanded, setExpanded] = useState(false);
+  const clampable = typeof value === "string" && value.length > 60;
+  const clamped = clampable && !expanded;
+
   return (
     <div
       style={{
-        display: "flex",
-        justifyContent: "space-between",
-        gap: "1rem",
+        display: "grid",
+        // Bounded label column; the value gets the remaining width.
+        gridTemplateColumns: "minmax(0, max-content) minmax(0, 1fr)",
+        maxWidth: "100%",
+        columnGap: "1rem",
         padding: "5px 0",
         borderBottom: "1px solid #f0f0f0",
         fontSize: "0.8rem",
         fontFamily: MONO,
       }}
     >
-      <span style={{ color: "#999", flexShrink: 0 }}>{label}</span>
       <span
-        style={{ color: "#222", textAlign: "right", wordBreak: "break-all" }}
+        title={label}
+        style={{
+          color: "#999",
+          maxWidth: "10rem",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {label}
+      </span>
+      <span
+        title={
+          clampable
+            ? expanded
+              ? "Click to collapse"
+              : "Click to expand"
+            : undefined
+        }
+        onClick={clampable ? () => setExpanded((e) => !e) : undefined}
+        style={{
+          color: "#222",
+          textAlign: "right",
+          minWidth: 0,
+          overflowWrap: "anywhere",
+          cursor: clampable ? "pointer" : undefined,
+          ...(clamped
+            ? {
+                display: "-webkit-box",
+                WebkitLineClamp: 3,
+                WebkitBoxOrient: "vertical" as const,
+                overflow: "hidden",
+              }
+            : {}),
+        }}
       >
         {value}
       </span>

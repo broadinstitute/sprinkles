@@ -25,19 +25,17 @@ const TERMINAL_STATUSES = new Set(["success", "error", "failed", "killed"]);
 
 // ── colour tokens ──────────────────────────────────────────────────────────
 
-const STATUS_STYLE: Record<
-  string,
-  { bg: string; text: string; dot: string }
-> = {
-  success: { bg: "#e7f5ec", text: "#1a7f44", dot: "#2ea05f" },
-  error: { bg: "#fdecea", text: "#c62828", dot: "#f44336" },
-  failed: { bg: "#fdecea", text: "#c62828", dot: "#f44336" },
-  killed: { bg: "#f5f5f5", text: "#616161", dot: "#9e9e9e" },
-  running: { bg: "#e8f0fe", text: "#1565c0", dot: "#2f6fdb" },
-  writing: { bg: "#e8f5e9", text: "#2e7d32", dot: "#4caf50" },
-  claimed: { bg: "#fff3e0", text: "#e65100", dot: "#fb8c00" },
-  pending: { bg: "#f5f5f5", text: "#757575", dot: "#bdbdbd" },
-};
+const STATUS_STYLE: Record<string, { bg: string; text: string; dot: string }> =
+  {
+    success: { bg: "#e7f5ec", text: "#1a7f44", dot: "#2ea05f" },
+    error: { bg: "#fdecea", text: "#c62828", dot: "#f44336" },
+    failed: { bg: "#fdecea", text: "#c62828", dot: "#f44336" },
+    killed: { bg: "#f5f5f5", text: "#616161", dot: "#9e9e9e" },
+    running: { bg: "#e8f0fe", text: "#1565c0", dot: "#2f6fdb" },
+    writing: { bg: "#e8f5e9", text: "#2e7d32", dot: "#4caf50" },
+    claimed: { bg: "#fff3e0", text: "#e65100", dot: "#fb8c00" },
+    pending: { bg: "#f5f5f5", text: "#757575", dot: "#bdbdbd" },
+  };
 
 function formatDuration(ms: number): string {
   if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
@@ -245,68 +243,65 @@ interface LifecycleStep {
 }
 
 function LifecycleDot({ step }: { step: LifecycleStep }) {
-  if (step.terminal && step.terminalReached) {
-    const bg = step.terminalOk ? "#1a7f44" : "#c62828";
+  const reached = step.terminal ? step.terminalReached : step.time != null;
+  if (!reached) {
     return (
       <span
         style={{
-          display: "inline-flex",
-          alignItems: "center",
-          justifyContent: "center",
+          display: "inline-block",
           width: 16,
           height: 16,
           borderRadius: "50%",
-          background: bg,
-          border: `3px solid ${bg}`,
+          background: "#fbfcfd",
+          border: "3px solid #d1d5db",
           flexShrink: 0,
           justifySelf: "center",
         }}
-      >
-        {step.terminalOk ? (
-          <svg
-            width="9"
-            height="9"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="#fff"
-            strokeWidth="3.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <polyline points="20 6 9 17 4 12" />
-          </svg>
-        ) : (
-          <svg
-            width="9"
-            height="9"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="#fff"
-            strokeWidth="3.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        )}
-      </span>
+      />
     );
   }
-  const happened = step.time != null;
+  // Filled circle: blue for intermediate steps, green/red for the terminal one.
+  const bg = !step.terminal
+    ? "#2f6fdb"
+    : step.terminalOk
+    ? "#1a7f44"
+    : "#c62828";
+  const showCheck = !step.terminal || step.terminalOk;
   return (
     <span
       style={{
-        display: "inline-block",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
         width: 16,
         height: 16,
         borderRadius: "50%",
-        background: "#fbfcfd",
-        border: `3px solid ${happened ? "#2f6fdb" : "#d1d5db"}`,
+        background: bg,
+        border: `3px solid ${bg}`,
         flexShrink: 0,
         justifySelf: "center",
       }}
-    />
+    >
+      <svg
+        width="9"
+        height="9"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="#fff"
+        strokeWidth="3.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        {showCheck ? (
+          <polyline points="20 6 9 17 4 12" />
+        ) : (
+          <>
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </>
+        )}
+      </svg>
+    </span>
   );
 }
 
@@ -372,7 +367,7 @@ function LifecycleStepper({
           : null,
       terminal: true,
       terminalReached: ["success", "error", "failed", "killed"].includes(
-        status
+        status,
       ),
       terminalOk: status === "success",
     },
