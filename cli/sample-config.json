@@ -2,7 +2,7 @@
   "gcsPrefix": "gs://sparkles-v100/results",
   "subscriberSA": "sprinkles-dashboard-user@depmap-portal-pipeline.iam.gserviceaccount.com",
   "sprinklesWorkerGCSPath": "gs://sparkles-v100/bin/sprinkles-linux-amd64-dev",
-  "serviceAccount": "sparkles@sparkles-v100.iam.gserviceaccount.com",
+  "serviceAccount": "sprinkles@sparkles-v100.iam.gserviceaccount.com",
   "region": "us-central1",
   "zones": ["us-central1-a", "us-central1-b", "us-central1-f", "us-central1-c"]
 }

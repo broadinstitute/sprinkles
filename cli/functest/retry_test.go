@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -261,5 +262,104 @@ func TestSubmitJob_ResubmissionRetriesExistingJob(t *testing.T) {
 	}
 	if status, out = env.post(t, "/api/v1/job", submitBody(name, cmds[:1])); status != http.StatusConflict {
 		t.Errorf("changed task count: want 409, got %d: %v", status, out)
+	}
+}
+
+// TestSubmitJob_FilesToLocalizeManifest checks that a job-level manifest is
+// given to every task without its own, a task-level one wins for its task,
+// and setting both (or a non-gs:// path) is rejected.
+func TestSubmitJob_FilesToLocalizeManifest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	env := newRetryEnv(t, ctx)
+
+	body := submitBody("manifest-"+randomSuffix(), [][]string{{"echo", "a"}, {"echo", "b"}})
+	body["filesToLocalizeManifest"] = "gs://bucket/job-manifest.json"
+	status, out := env.post(t, "/api/v1/job", body)
+	if status != http.StatusOK {
+		t.Fatalf("submit: want 200, got %d: %v", status, out)
+	}
+	tasks, err := sprinkles.NewFirestoreTaskQueue(env.fs, nil).ListTasksForJob(ctx, out["id"].(string))
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("listing tasks: %v (%d)", err, len(tasks))
+	}
+	for _, task := range tasks {
+		if task.FilesToLocalizeManifest != "gs://bucket/job-manifest.json" {
+			t.Errorf("task %d: want job manifest, got %q", task.TaskIndex, task.FilesToLocalizeManifest)
+		}
+	}
+
+	body = submitBody("manifest-"+randomSuffix(), [][]string{{"echo", "a"}, {"echo", "b"}})
+	body["tasks"].([]map[string]any)[1]["filesToLocalizeManifest"] = "gs://bucket/task-manifest.json"
+	status, out = env.post(t, "/api/v1/job", body)
+	if status != http.StatusOK {
+		t.Fatalf("submit with task manifest: want 200, got %d: %v", status, out)
+	}
+	tasks, err = sprinkles.NewFirestoreTaskQueue(env.fs, nil).ListTasksForJob(ctx, out["id"].(string))
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("listing tasks: %v (%d)", err, len(tasks))
+	}
+	for _, task := range tasks {
+		want := ""
+		if task.TaskIndex == 1 {
+			want = "gs://bucket/task-manifest.json"
+		}
+		if task.FilesToLocalizeManifest != want {
+			t.Errorf("task %d: want manifest %q, got %q", task.TaskIndex, want, task.FilesToLocalizeManifest)
+		}
+	}
+
+	body["filesToLocalizeManifest"] = "gs://bucket/job-manifest.json"
+	if status, out = env.post(t, "/api/v1/job", body); status != http.StatusBadRequest {
+		t.Errorf("job and task manifest: want 400, got %d: %v", status, out)
+	}
+	body = submitBody("manifest-"+randomSuffix(), [][]string{{"echo", "a"}})
+	body["filesToLocalizeManifest"] = "/local/manifest.json"
+	if status, out = env.post(t, "/api/v1/job", body); status != http.StatusBadRequest {
+		t.Errorf("non-gs:// manifest: want 400, got %d: %v", status, out)
+	}
+}
+
+// TestSubmitJob_GCSURLEncoding checks that a job name is percent-encoded into
+// the default result path, and that malformed gs:// URLs are rejected at
+// submission rather than failing each task later.
+func TestSubmitJob_GCSURLEncoding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	env := newRetryEnv(t, ctx)
+
+	name := "my job #1 " + randomSuffix()
+	status, out := env.post(t, "/api/v1/job", submitBody(name, [][]string{{"echo", "a"}}))
+	if status != http.StatusOK {
+		t.Fatalf("submit: want 200, got %d: %v", status, out)
+	}
+	snap, err := env.fs.Collection(sprinkles.JobCollection).Doc(out["id"].(string)).Get(ctx)
+	if err != nil {
+		t.Fatalf("getting job: %v", err)
+	}
+	want := env.gcsBase + "/" + strings.ReplaceAll(strings.ReplaceAll(name, " ", "%20"), "#", "%23")
+	if rp, _ := snap.DataAt("result_path"); rp != want {
+		t.Errorf("result_path: want %s, got %v", want, rp)
+	}
+
+	for field, mutate := range map[string]func(map[string]any){
+		"stray %": func(b map[string]any) {
+			b["filesToLocalize"] = []map[string]any{{"source": "gs://b/50%.txt", "destination": "x"}}
+		},
+		"bad generation": func(b map[string]any) {
+			b["filesToLocalize"] = []map[string]any{{"source": "gs://b/o#v2", "destination": "x"}}
+		},
+		"local source": func(b map[string]any) {
+			b["filesToLocalize"] = []map[string]any{{"source": "/tmp/x", "destination": "x"}}
+		},
+		"resultPath gen":  func(b map[string]any) { b["resultPath"] = "gs://b/out#5" },
+		"destination gen": func(b map[string]any) { b["tasks"].([]map[string]any)[0]["destination"] = "gs://b/out#5" },
+		"manifest no key": func(b map[string]any) { b["filesToLocalizeManifest"] = "gs://b/" },
+	} {
+		body := submitBody("bad-url-"+randomSuffix(), [][]string{{"echo", "a"}})
+		mutate(body)
+		if status, out := env.post(t, "/api/v1/job", body); status != http.StatusBadRequest {
+			t.Errorf("%s: want 400, got %d: %v", field, status, out)
+		}
 	}
 }

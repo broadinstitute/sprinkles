@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"cloud.google.com/go/storage"
+	"github.com/broadinstitute/sprinkles/gcsurl"
 )
 
 // JobResultWriter writes a job_summary.json file to Job.ResultPath once a job
@@ -51,7 +51,7 @@ func (w *JobResultWriter) WriteJobSummary(ctx context.Context, jobID string) err
 		return fmt.Errorf("marshalling job summary: %w", err)
 	}
 
-	destPath := strings.TrimSuffix(job.ResultPath, "/") + "/" + JobSummaryFile
+	destPath := gcsurl.Join(job.ResultPath, JobSummaryFile)
 	bucket, object, err := parseGCSPath(destPath)
 	if err != nil {
 		return err
@@ -67,7 +67,7 @@ func (w *JobResultWriter) WriteJobSummary(ctx context.Context, jobID string) err
 // DeleteJobSummary removes <resultPath>/job_summary.json. A missing object is
 // not an error.
 func DeleteJobSummary(ctx context.Context, gcsClient *storage.Client, resultPath string) error {
-	destPath := strings.TrimSuffix(resultPath, "/") + "/" + JobSummaryFile
+	destPath := gcsurl.Join(resultPath, JobSummaryFile)
 	bucket, object, err := parseGCSPath(destPath)
 	if err != nil {
 		return err

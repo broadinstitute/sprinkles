@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/storage"
 	"github.com/broadinstitute/sprinkles"
 	"github.com/broadinstitute/sprinkles/dev"
+	"github.com/broadinstitute/sprinkles/gcsurl"
 	"github.com/google/uuid"
 )
 
@@ -458,5 +460,99 @@ func TestUpdateWorkpool_NegativeValue(t *testing.T) {
 	}
 	if wp.MaxWorkerCount != 10 {
 		t.Errorf("MaxWorkerCount: want unchanged 10, got %d", wp.MaxWorkerCount)
+	}
+}
+
+// TestLocalizePinnedGeneration checks that a "gs://b/o#<generation>" source
+// localizes that exact generation even after the object has been overwritten,
+// and that a task pinned to a generation which no longer exists fails rather
+// than reading the current content. The input and output object keys contain
+// '#', '%' and spaces, which must survive percent-encoding in gs:// URLs.
+func TestLocalizePinnedGeneration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	startFirestoreEmulator(t)
+	startPubSubEmulator(t)
+	startGCSEmulator(t)
+
+	fsClient := newFirestoreClient(t, ctx)
+	psClient := newPubSubClient(t, ctx)
+	gcsClient := newGCSClient(t, ctx)
+	ensureTopics(t, ctx, psClient)
+
+	// Old generations are only retained in a versioned bucket.
+	versionedBucket := "versioned-" + randomSuffix()
+	bucket := gcsClient.Bucket(versionedBucket)
+	if err := bucket.Create(ctx, testProject, &storage.BucketAttrs{VersioningEnabled: true}); err != nil {
+		t.Fatalf("creating versioned bucket: %v", err)
+	}
+	const inputKey = "inputs/a #1 50%.txt"
+	writeGCSObject(t, ctx, bucket, inputKey, "old")
+	attrs, err := bucket.Object(inputKey).Attrs(ctx)
+	if err != nil {
+		t.Fatalf("reading attrs: %v", err)
+	}
+	oldGeneration := attrs.Generation
+	writeGCSObject(t, ctx, bucket, inputKey, "new")
+
+	workpoolID := "pool-generation-" + randomSuffix()
+	startWorker(t, ctx, workpoolID)
+
+	jobID := uuid.New().String()
+	job := sprinkles.Job{
+		JobID:      jobID,
+		WorkpoolID: workpoolID,
+		Resources:  []sprinkles.ResourceEntry{{Name: "slots", Value: 1}},
+	}
+	if _, err := fsClient.Collection(sprinkles.JobCollection).Doc(jobID).Set(ctx, job); err != nil {
+		t.Fatalf("writing job: %v", err)
+	}
+	gcsBase := fmt.Sprintf("gs://%s/jobs/%s", gcsBucket, jobID)
+	sources := []string{
+		gcsurl.FormatGeneration(versionedBucket, inputKey, oldGeneration), // pinned: must see "old"
+		gcsurl.FormatGeneration(versionedBucket, inputKey, 1),             // no such generation: must fail
+	}
+	taskIDs := make([]string, len(sources))
+	for i, src := range sources {
+		taskIDs[i] = uuid.New().String()
+		task := sprinkles.Task{
+			JobID:       jobID,
+			TaskID:      taskIDs[i],
+			TaskIndex:   i,
+			WorkpoolID:  workpoolID,
+			Status:      sprinkles.StatusPending,
+			Command:     []string{"sh", "-c", "cp a.txt 'out #2%.txt'"},
+			DockerImage: "unused",
+			LogPath:     fmt.Sprintf("%s/logs/%s.log", gcsBase, taskIDs[i]),
+			ResultPath:  fmt.Sprintf("%s/results/%d", gcsBase, i),
+			FilesToLocalize: []sprinkles.FileToLocalize{
+				{Source: src, Destination: "a.txt"},
+			},
+		}
+		if _, err := fsClient.Collection(sprinkles.TaskCollection).Doc(taskIDs[i]).Set(ctx, task); err != nil {
+			t.Fatalf("writing task: %v", err)
+		}
+	}
+
+	statuses := waitForAllTasksTerminal(t, ctx, fsClient, jobID, 60*time.Second)
+	if statuses[taskIDs[0]] != sprinkles.StatusSuccess {
+		t.Fatalf("pinned task: want status=%s, got %s", sprinkles.StatusSuccess, statuses[taskIDs[0]])
+	}
+	if statuses[taskIDs[1]] == sprinkles.StatusSuccess {
+		t.Errorf("task pinned to a missing generation: want failure, got %s", statuses[taskIDs[1]])
+	}
+
+	r, err := gcsClient.Bucket(gcsBucket).Object(fmt.Sprintf("jobs/%s/results/0/out #2%%.txt", jobID)).NewReader(ctx)
+	if err != nil {
+		t.Fatalf("reading result: %v", err)
+	}
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("reading result data: %v", err)
+	}
+	if got := string(data); got != "old" {
+		t.Errorf("pinned generation: want %q, got %q", "old", got)
 	}
 }

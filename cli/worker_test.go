@@ -402,3 +402,80 @@ func TestWorkerMainLoop_ContextCancelledDuringDrain(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+// --- resolveFilesToLocalize ---
+
+func TestResolveFilesToLocalize(t *testing.T) {
+	ctx := context.Background()
+	manifestJSON := func(files ...FileToLocalize) []byte {
+		b, err := json.Marshal(files)
+		require.NoError(t, err)
+		return b
+	}
+
+	t.Run("no manifest returns inline files", func(t *testing.T) {
+		inline := []FileToLocalize{{Source: "gs://b/a", Destination: "a"}}
+		got, err := resolveFilesToLocalize(ctx, newMockTransferClient(), &Task{FilesToLocalize: inline})
+		require.NoError(t, err)
+		require.Equal(t, inline, got)
+	})
+
+	t.Run("manifest entries are added to inline files", func(t *testing.T) {
+		tc := newMockTransferClient()
+		tc.files["gs://b/m.json"] = manifestJSON(
+			FileToLocalize{Source: "gs://b/x", Destination: "x"},
+			FileToLocalize{Source: "gs://b/y", Destination: "y", IsExecutable: true},
+		)
+		task := &Task{
+			FilesToLocalizeManifest: "gs://b/m.json",
+			FilesToLocalize:         []FileToLocalize{{Source: "gs://b/a", Destination: "a"}},
+		}
+		got, err := resolveFilesToLocalize(ctx, tc, task)
+		require.NoError(t, err)
+		require.Equal(t, []FileToLocalize{
+			{Source: "gs://b/a", Destination: "a"},
+			{Source: "gs://b/x", Destination: "x"},
+			{Source: "gs://b/y", Destination: "y", IsExecutable: true},
+		}, got)
+	})
+
+	t.Run("manifest only", func(t *testing.T) {
+		tc := newMockTransferClient()
+		tc.files["gs://b/m.json"] = manifestJSON(FileToLocalize{Source: "gs://b/x", Destination: "x"})
+		got, err := resolveFilesToLocalize(ctx, tc, &Task{FilesToLocalizeManifest: "gs://b/m.json"})
+		require.NoError(t, err)
+		require.Equal(t, []FileToLocalize{{Source: "gs://b/x", Destination: "x"}}, got)
+	})
+
+	t.Run("pinned generation URL is passed through to the download", func(t *testing.T) {
+		tc := newMockTransferClient()
+		tc.files["gs://b/m.json#123"] = manifestJSON(FileToLocalize{Source: "gs://b/x", Destination: "x"})
+		got, err := resolveFilesToLocalize(ctx, tc, &Task{FilesToLocalizeManifest: "gs://b/m.json#123"})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+	})
+
+	t.Run("does not modify the task's inline slice", func(t *testing.T) {
+		tc := newMockTransferClient()
+		tc.files["gs://b/m.json"] = manifestJSON(FileToLocalize{Source: "gs://b/x", Destination: "x"})
+		// Spare capacity, so a naive append would write into the backing array.
+		inline := make([]FileToLocalize, 1, 4)
+		inline[0] = FileToLocalize{Source: "gs://b/a", Destination: "a"}
+		task := &Task{FilesToLocalizeManifest: "gs://b/m.json", FilesToLocalize: inline}
+		_, err := resolveFilesToLocalize(ctx, tc, task)
+		require.NoError(t, err)
+		require.Equal(t, FileToLocalize{}, inline[:2][1])
+	})
+
+	t.Run("missing manifest is an error", func(t *testing.T) {
+		_, err := resolveFilesToLocalize(ctx, newMockTransferClient(), &Task{FilesToLocalizeManifest: "gs://b/nope.json"})
+		require.ErrorContains(t, err, "downloading files_to_localize manifest")
+	})
+
+	t.Run("malformed manifest is an error", func(t *testing.T) {
+		tc := newMockTransferClient()
+		tc.files["gs://b/m.json"] = []byte("not json")
+		_, err := resolveFilesToLocalize(ctx, tc, &Task{FilesToLocalizeManifest: "gs://b/m.json"})
+		require.ErrorContains(t, err, "parsing manifest")
+	})
+}

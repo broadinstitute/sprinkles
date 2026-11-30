@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
+	"github.com/broadinstitute/sprinkles/gcsurl"
 )
 
 // defaultStageInterval is long-lived by design: Stage is used to cache local
@@ -60,7 +61,7 @@ func (s *Stager) Stage(ctx context.Context, gcsPrefix, localPath string) (string
 		}
 	}
 
-	return "gs://" + bucket + "/" + store.key(path), nil
+	return gcsurl.Format(bucket, store.key(path)), nil
 }
 
 // hashFile returns the hex-encoded sha256 digest of the file at path,

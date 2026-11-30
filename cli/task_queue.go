@@ -231,9 +231,10 @@ type Task struct {
 	DockerImage string   `firestore:"docker_image" json:"docker_image"`
 	ResultPath  string   `firestore:"result_path" json:"result_path"`
 	LogPath     string   `firestore:"log_path" json:"log_path"`
-	// either FilesToLocalizeManifest or FilesToLocalize will be populated. If there's a small
-	// number of files, we can just store them in the task, but if we have a large number of files
-	// write them to cloud storage as a manifest and read them from there instead.
+	// Files to localize can be given inline (FilesToLocalize), as a manifest in cloud storage
+	// (FilesToLocalizeManifest), or both; the worker localizes the union. Inline is fine for a
+	// small number of files, but a large list should be written to cloud storage as a manifest
+	// because Firestore caps a document at 1 MiB.
 	FilesToLocalizeManifest string           `firestore:"files_to_localize_manifest" json:"files_to_localize_manifest,omitempty"`
 	FilesToLocalize         []FileToLocalize `firestore:"files_to_localize" json:"files_to_localize,omitempty"`
 	Labels                  []Label          `firestore:"labels" json:"labels"`

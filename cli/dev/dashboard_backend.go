@@ -24,6 +24,7 @@ import (
 	"cloud.google.com/go/storage"
 	"github.com/broadinstitute/sprinkles"
 	"github.com/broadinstitute/sprinkles/dev/webui"
+	"github.com/broadinstitute/sprinkles/gcsurl"
 	"github.com/broadinstitute/sprinkles/monitor"
 	"github.com/google/uuid"
 	"github.com/urfave/cli"
@@ -136,7 +137,7 @@ func handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -915,9 +916,14 @@ type submitFileToLocalizeRequest = sprinkles.FileToLocalize
 // submitTaskRequest mirrors openapi's Task schema.
 type submitTaskRequest struct {
 	FilesToLocalize []submitFileToLocalizeRequest `json:"filesToLocalize"`
-	Image           string                        `json:"image"`
-	Command         []string                      `json:"command"`
-	Destination     string                        `json:"destination"`
+	// FilesToLocalizeManifest is the gs:// path of a JSON array of
+	// FileToLocalize, for file lists too large to store inline on the task
+	// document (Firestore caps a document at 1 MiB). The worker downloads it
+	// and localizes its entries in addition to the inline filesToLocalize.
+	FilesToLocalizeManifest string   `json:"filesToLocalizeManifest,omitempty"`
+	Image                   string   `json:"image"`
+	Command                 []string `json:"command"`
+	Destination             string   `json:"destination"`
 }
 
 // submitJobRequest mirrors openapi's SubmitJobBody schema.
@@ -925,10 +931,15 @@ type submitJobRequest struct {
 	Name            string                        `json:"name"`
 	Resources       []sprinkles.ResourceEntry     `json:"resources"`
 	FilesToLocalize []submitFileToLocalizeRequest `json:"filesToLocalize"`
-	Labels          []sprinkles.Label             `json:"labels"`
-	Tasks           []submitTaskRequest           `json:"tasks"`
-	Workpool        WorkpoolSpec                  `json:"workpool"`
-	ResultPath      string                        `json:"resultPath,omitempty"`
+	// FilesToLocalizeManifest is a job-level manifest (see
+	// submitTaskRequest.FilesToLocalizeManifest) given to every task that
+	// doesn't set its own. A task holds a single manifest path, so setting it
+	// on both the job and a task is rejected.
+	FilesToLocalizeManifest string              `json:"filesToLocalizeManifest,omitempty"`
+	Labels                  []sprinkles.Label   `json:"labels"`
+	Tasks                   []submitTaskRequest `json:"tasks"`
+	Workpool                WorkpoolSpec        `json:"workpool"`
+	ResultPath              string              `json:"resultPath,omitempty"`
 }
 
 // submitJobResponse mirrors openapi's SubmitJobResponse schema.
@@ -1034,6 +1045,57 @@ var workpoolIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,34}$`)
 // project is left to IAM.
 var projectIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 
+// validateSubmitGCSURLs checks every gs:// URL in a submission (see package
+// gcsurl: keys are percent-encoded, '#' introduces a generation), returning
+// "" if they are all valid or else a message for a 400. Files to localize and
+// manifests are read, so may pin a generation; result paths are written, so
+// may not. Catching these here fails the submission instead of each task.
+func validateSubmitGCSURLs(req *submitJobRequest) string {
+	checkRead := func(field, u string) string {
+		if _, _, _, err := gcsurl.ParseObject(u); err != nil {
+			return fmt.Sprintf("%s: %v", field, err)
+		}
+		return ""
+	}
+	checkFiles := func(field string, files []submitFileToLocalizeRequest) string {
+		for j, f := range files {
+			if msg := checkRead(fmt.Sprintf("%s[%d].source", field, j), f.Source); msg != "" {
+				return msg
+			}
+		}
+		return ""
+	}
+	if req.ResultPath != "" {
+		if _, _, err := gcsurl.ParseNoGeneration(req.ResultPath); err != nil {
+			return fmt.Sprintf("'resultPath': %v", err)
+		}
+	}
+	if req.FilesToLocalizeManifest != "" {
+		if msg := checkRead("'filesToLocalizeManifest'", req.FilesToLocalizeManifest); msg != "" {
+			return msg
+		}
+	}
+	if msg := checkFiles("filesToLocalize", req.FilesToLocalize); msg != "" {
+		return msg
+	}
+	for i, t := range req.Tasks {
+		if t.FilesToLocalizeManifest != "" {
+			if msg := checkRead(fmt.Sprintf("task %d: 'filesToLocalizeManifest'", i), t.FilesToLocalizeManifest); msg != "" {
+				return msg
+			}
+		}
+		if msg := checkFiles(fmt.Sprintf("task %d: filesToLocalize", i), t.FilesToLocalize); msg != "" {
+			return msg
+		}
+		if t.Destination != "" {
+			if _, _, err := gcsurl.ParseNoGeneration(t.Destination); err != nil {
+				return fmt.Sprintf("task %d: 'destination': %v", i, err)
+			}
+		}
+	}
+	return ""
+}
+
 func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -1064,13 +1126,21 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "'workpool.provisionMode' must be one of 'spot', 'normal', or 'flex'")
 		return
 	}
-	for _, t := range req.Tasks {
+	if msg := validateSubmitGCSURLs(&req); msg != "" {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", msg)
+		return
+	}
+	for i, t := range req.Tasks {
 		if t.Image == "" {
 			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "each task requires 'image'")
 			return
 		}
 		if len(t.Command) == 0 {
 			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "each task requires 'command'")
+			return
+		}
+		if t.FilesToLocalizeManifest != "" && req.FilesToLocalizeManifest != "" {
+			writeError(w, http.StatusBadRequest, "BAD_REQUEST", fmt.Sprintf("task %d: 'filesToLocalizeManifest' cannot be set on both the job and a task", i))
 			return
 		}
 	}
@@ -1103,7 +1173,9 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 	// result path, this submission is a retry of it.
 	jobResultPath := strings.TrimSuffix(req.ResultPath, "/")
 	if jobResultPath == "" {
-		jobResultPath = strings.TrimSuffix(s.config.GCSPrefix, "/") + "/" + req.Name
+		// The name is a raw key segment, so it is percent-encoded onto the
+		// (already encoded) prefix.
+		jobResultPath = gcsurl.Join(s.config.GCSPrefix, req.Name)
 	}
 	existing, err := s.findLiveJobByResultPath(ctx, jobResultPath)
 	if err != nil {
@@ -1201,19 +1273,24 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 			// Per-task files are localized in addition to job-level files.
 			filesToLocalize := append([]sprinkles.FileToLocalize{}, req.FilesToLocalize...)
 			filesToLocalize = append(filesToLocalize, t.FilesToLocalize...)
+			manifest := t.FilesToLocalizeManifest
+			if manifest == "" {
+				manifest = req.FilesToLocalizeManifest
+			}
 			task := sprinkles.Task{
-				JobID:           jobID,
-				TaskID:          taskIDs[i],
-				TaskIndex:       i,
-				WorkpoolID:      workpoolID,
-				Status:          sprinkles.StatusPending,
-				Command:         t.Command,
-				DockerImage:     t.Image,
-				FilesToLocalize: filesToLocalize,
-				Labels:          req.Labels,
-				ResultPath:      resultPath,
-				LogPath:         resultPath + "/stdout.txt",
-				Expiry:          now.Add(7 * 24 * time.Hour),
+				JobID:                   jobID,
+				TaskID:                  taskIDs[i],
+				TaskIndex:               i,
+				WorkpoolID:              workpoolID,
+				Status:                  sprinkles.StatusPending,
+				Command:                 t.Command,
+				DockerImage:             t.Image,
+				FilesToLocalize:         filesToLocalize,
+				FilesToLocalizeManifest: manifest,
+				Labels:                  req.Labels,
+				ResultPath:              resultPath,
+				LogPath:                 resultPath + "/stdout.txt",
+				Expiry:                  now.Add(7 * 24 * time.Hour),
 			}
 			if err := tx.Set(s.fs.Collection(sprinkles.TaskCollection).Doc(taskIDs[i]), task); err != nil {
 				return err
@@ -1415,7 +1492,7 @@ func (s *dashboardServer) retryJob(ctx context.Context, job *sprinkles.Job) (sub
 		}
 		if snap, err := s.fs.Collection(monitor.CollectionWorkPoolSummary).Doc(job.WorkpoolID).Get(ctx); err == nil {
 			if state, err := snap.DataAt("state"); err == nil && state == string(monitor.WorkPoolStatusHalted) {
-				resp.Warning = fmt.Sprintf("workpool %s is halted; the retried tasks will not run until it is reset", job.WorkpoolID)
+				resp.Warning = fmt.Sprintf("workpool %s is halted; the retried tasks may not run if there are no workers already running.", job.WorkpoolID)
 			}
 		}
 	}
@@ -1939,6 +2016,9 @@ type taskResponse struct {
 	// FoundPriorResult is true when the task was not run because a successful
 	// task_summary.json already existed at its result path.
 	FoundPriorResult bool `json:"found_prior_result,omitempty"`
+	// FilesToLocalizeManifest is the gs:// manifest the task's files to
+	// localize are read from, if it has one.
+	FilesToLocalizeManifest string `json:"files_to_localize_manifest,omitempty"`
 }
 
 // instanceNameRe parses the custom "project/<project>/zone/<zone>/instance/<instance>"
@@ -1990,7 +2070,8 @@ func (s *dashboardServer) handleGetTask(w http.ResponseWriter, r *http.Request) 
 		FailureReason:  task.FailureReason,
 		Labels:         labels,
 
-		FoundPriorResult: task.FoundPriorResult,
+		FoundPriorResult:        task.FoundPriorResult,
+		FilesToLocalizeManifest: task.FilesToLocalizeManifest,
 	}
 	// ExitCode: only include for completed tasks (terminal states record it meaningfully).
 	if !sprinkles.IsActiveStatus(task.Status) && task.Status != sprinkles.StatusPending {

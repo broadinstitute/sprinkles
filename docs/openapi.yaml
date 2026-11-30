@@ -90,6 +90,18 @@ components:
           items:
             $ref: "#/components/schemas/FileToLocalize"
 
+        filesToLocalizeManifest:
+          type: string
+          description: |-
+            gs:// path of a JSON array of FileToLocalize, stored on every task that
+            doesn't set its own `filesToLocalizeManifest` (persisted as
+            `Task.FilesToLocalizeManifest`). Use it instead of `filesToLocalize` when the
+            list is too large to copy inline onto every task document (Firestore limits a
+            document to 1 MiB). The worker downloads it and localizes its entries in
+            addition to the task's inline files. Setting it together with a task-level
+            manifest is a 400. The file is not checked at submission; a missing or
+            malformed manifest fails the task when a worker runs it.
+
         labels:
           type: array
           description: |
@@ -360,7 +372,13 @@ components:
       properties:
         source:
           type: string
-          description: Location the file is copied from (e.g. a gs:// URL).
+          description: |-
+            Location the file is copied from: a gs:// URL whose object key is
+            percent-encoded (a literal `%`, `#` or `?` in the key is written `%25`, `%23`,
+            `%3F`), optionally pinned to an object generation as
+            `gs://bucket/key#<generation>`. A pinned download fails rather than reading
+            newer content if that generation no longer exists (old generations are kept only
+            in buckets with Object Versioning). Malformed URLs are rejected with a 400.
         destination:
           type: string
           description: Path on the worker VM the file is copied to.
@@ -385,11 +403,17 @@ components:
           description: |-
             Files to localize onto the worker before this task runs, in addition to any
             job-level `filesToLocalize`. Persisted as `Task.FilesToLocalize`
-            (firestore field `files_to_localize`) - see also
-            `Task.FilesToLocalizeManifest`, which the server uses instead when the file
-            list is too large to store inline.
+            (firestore field `files_to_localize`). For a list too large to store
+            inline, use `filesToLocalizeManifest` instead.
           items:
             $ref: "#/components/schemas/FileToLocalize"
+        filesToLocalizeManifest:
+          type: string
+          description: |-
+            gs:// path of a JSON array of FileToLocalize for this task, localized in
+            addition to the inline `filesToLocalize`. Persisted as
+            `Task.FilesToLocalizeManifest` (firestore field `files_to_localize_manifest`).
+            Mutually exclusive with the job-level `filesToLocalizeManifest`.
         image:
           type: string
           description: |-

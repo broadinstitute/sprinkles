@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	pubsubpb "cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 	"cloud.google.com/go/storage"
+	"github.com/broadinstitute/sprinkles/gcsurl"
 	"github.com/google/uuid"
 	"github.com/urfave/cli"
 	"google.golang.org/api/option"
@@ -747,7 +749,9 @@ func uploadResults(ctx context.Context, tc TransferClient, paths *TaskPaths, res
 		if err != nil {
 			return err
 		}
-		destGCSPath := strings.TrimSuffix(resultPath, "/") + "/" + filepath.ToSlash(relPath)
+		// relPath is a raw object-key suffix (a file name may contain '#',
+		// '%', spaces, ...), so it is percent-encoded onto resultPath.
+		destGCSPath := gcsurl.Join(resultPath, filepath.ToSlash(relPath))
 		return tc.uploadFile(ctx, localPath, destGCSPath)
 	})
 }
@@ -778,7 +782,7 @@ func uploadTaskSummary(ctx context.Context, tc TransferClient, paths *TaskPaths,
 		return fmt.Errorf("writing task summary: %w", err)
 	}
 	defer os.Remove(localPath)
-	destPath := strings.TrimSuffix(resultPath, "/") + "/" + TaskSummaryFile
+	destPath := gcsurl.Join(resultPath, TaskSummaryFile)
 	if err := tc.uploadFile(ctx, localPath, destPath); err != nil {
 		return fmt.Errorf("uploading task summary: %w", err)
 	}
@@ -801,7 +805,7 @@ func priorResultSucceeded(ctx context.Context, tc TransferClient, t *Task) bool 
 	tmp.Close()
 	defer os.Remove(tmpPath)
 
-	if err := tc.downloadFile(ctx, strings.TrimSuffix(t.ResultPath, "/")+"/"+TaskSummaryFile, tmpPath); err != nil {
+	if err := tc.downloadFile(ctx, gcsurl.Join(t.ResultPath, TaskSummaryFile), tmpPath); err != nil {
 		return false // normal case: no prior result
 	}
 	data, err := os.ReadFile(tmpPath)
@@ -870,7 +874,8 @@ func resolveFilesToLocalize(ctx context.Context, tc TransferClient, t *Task) ([]
 		return nil, fmt.Errorf("parsing manifest: %w", err)
 	}
 
-	return append(t.FilesToLocalize, manifest...), nil
+	// Clone so appending never writes into the task's own backing array.
+	return append(slices.Clone(t.FilesToLocalize), manifest...), nil
 }
 
 func prepareWorkDir(ctx context.Context, tc TransferClient, workDirParent string, filesToLocalize []FileToLocalize) (*TaskPaths, error) {

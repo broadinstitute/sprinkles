@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"cloud.google.com/go/storage"
+	"github.com/broadinstitute/sprinkles/gcsurl"
 	"google.golang.org/api/iterator"
 )
 
@@ -149,16 +150,10 @@ func (s *gcsStore) delete(ctx context.Context, paths []string) error {
 	return nil
 }
 
-// parseGCSPath splits a "gs://bucket/object" path into bucket and object.
-// object may be empty (path pointing at the bucket root).
+// parseGCSPath splits a "gs://bucket/key" URL into bucket and decoded object
+// key (keys are percent-encoded in gs:// URLs; see package gcsurl). object
+// may be empty (path pointing at the bucket root). A generation is rejected:
+// this is a staging prefix that objects are written under.
 func parseGCSPath(gcsPath string) (bucket, object string, err error) {
-	if !strings.HasPrefix(gcsPath, "gs://") {
-		return "", "", fmt.Errorf("invalid GCS path %q: must start with gs://", gcsPath)
-	}
-	path := strings.TrimPrefix(gcsPath, "gs://")
-	bucket, object, _ = strings.Cut(path, "/")
-	if bucket == "" {
-		return "", "", fmt.Errorf("invalid GCS path %q: missing bucket", gcsPath)
-	}
-	return bucket, object, nil
+	return gcsurl.ParseNoGeneration(gcsPath)
 }

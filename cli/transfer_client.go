@@ -2,12 +2,13 @@ package sprinkles
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"cloud.google.com/go/storage"
+	"github.com/broadinstitute/sprinkles/gcsurl"
 )
 
 type GCSTransferClient struct {
@@ -39,13 +40,25 @@ func (tc *GCSTransferClient) uploadFile(ctx context.Context, localPath, gcsPath 
 	return w.Close()
 }
 
+// downloadFile copies a GCS object to localPath. The key in gcsPath is
+// percent-encoded, and gcsPath may pin a specific object generation as
+// "gs://bucket/key#<generation>" (see package gcsurl); the download then
+// fails rather than silently reading newer content if that generation is no
+// longer available.
 func (tc *GCSTransferClient) downloadFile(ctx context.Context, gcsPath, localPath string) error {
-	bucket, object, err := parseGCSPath(gcsPath)
+	bucket, object, generation, err := gcsurl.ParseObject(gcsPath)
 	if err != nil {
 		return err
 	}
-	r, err := tc.gcsClient.Bucket(bucket).Object(object).NewReader(ctx)
+	obj := tc.gcsClient.Bucket(bucket).Object(object)
+	if generation != 0 {
+		obj = obj.Generation(generation)
+	}
+	r, err := obj.NewReader(ctx)
 	if err != nil {
+		if generation != 0 && errors.Is(err, storage.ErrObjectNotExist) {
+			return fmt.Errorf("opening GCS object %s: generation %d not found (the object was overwritten or deleted and that generation is not retained): %w", gcsPath, generation, err)
+		}
 		return fmt.Errorf("opening GCS object: %w", err)
 	}
 	defer r.Close()
@@ -62,11 +75,17 @@ func (tc *GCSTransferClient) downloadFile(ctx context.Context, gcsPath, localPat
 	return nil
 }
 
+// parseGCSPath splits a gs:// URL that is written to (an upload destination,
+// job_summary.json) into bucket and decoded object key. Keys are
+// percent-encoded in gs:// URLs (see package gcsurl); a generation is
+// rejected, since a write always creates a new one.
 func parseGCSPath(gcsPath string) (bucket, object string, err error) {
-	if !strings.HasPrefix(gcsPath, "gs://") {
-		return "", "", fmt.Errorf("invalid GCS path %q: must start with gs://", gcsPath)
+	bucket, object, err = gcsurl.ParseNoGeneration(gcsPath)
+	if err != nil {
+		return "", "", err
 	}
-	path := strings.TrimPrefix(gcsPath, "gs://")
-	bucket, object, _ = strings.Cut(path, "/")
+	if object == "" {
+		return "", "", fmt.Errorf("invalid GCS path %q: must name an object (gs://<bucket>/<key>)", gcsPath)
+	}
 	return bucket, object, nil
 }

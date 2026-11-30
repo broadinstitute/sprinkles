@@ -80,9 +80,22 @@ One document per task. The document ID is the `task_id`.
 
 | Field           | Type   | Description                                                                                  |
 | --------------- | ------ | -------------------------------------------------------------------------------------------- |
-| `source`        | string | GCS path of the file to download (e.g. `gs://bucket/path/file.txt`)                          |
+| `source`        | string | GCS path of the file to download (e.g. `gs://bucket/path/file.txt`). The key is percent-encoded and may pin an object generation, `gs://bucket/path/file.txt#<generation>`; see [`gs://` URLs](#gs-urls) below. |
 | `destination`   | string | Relative path under the working directory where the file is written (e.g. `inputs/file.txt`) |
 | `is_executable` | bool   | If true, the file is made executable after download. Defaults to false if omitted.           |
+
+### `gs://` URLs
+
+Every GCS location in the data model (`source`, `files_to_localize_manifest`, `result_path`, `log_path`, `SprinklesConfig.gcs_prefix`, staging prefixes) is a URL of the form `gs://<bucket>/<key>[#<generation>]`. All parsing and formatting goes through `cli/gcsurl`.
+
+- **The key is percent-encoded**, as in a URL path. GCS allows almost any character in an object name, so without encoding a URL can't say which key it names. When a URL is formatted, `/`, letters, digits and `-._~!$&'()*+,;=:@` are left as is. Every other byte, notably `%`, `#`, `?`, space and non-ASCII, is written as `%XX`. When parsing, the key is decoded with `url.PathUnescape`, so a key needing no escapes reads as is, and an unescaped space is tolerated. A literal `%` must be written `%25`: a stray `%` or a malformed escape such as `%zz` is an error. A key containing `#` must be written `%23`.
+- **A bare `#` always starts a generation**, which must be a positive integer (`gs://b/data.csv#1712345678901234`). The object `x#1` is `gs://b/x%231`, and generation 7 of it is `gs://b/x%231#7`.
+- **Generation pinning.** A `source` or `files_to_localize_manifest` with a generation is read at exactly that generation. The task then sees the content its caller recorded, even if the object is overwritten before the task starts. If that generation no longer exists, localization fails and the task fails rather than reading newer content. GCS keeps a non-live generation only in a bucket with Object Versioning enabled (and within any lifecycle/soft-delete retention). Without versioning, a pin works only until the object is next overwritten.
+- **Generations are for reads only.** Result paths, log paths, `destination` and staging prefixes are written to or used as prefixes, and a URL with a generation is rejected there.
+- **Derived URLs are encoded.** Output files uploaded from the work dir are joined onto `result_path` with their names percent-encoded (`gcsurl.Join`). An output `out #1.txt` lands at `<result_path>/out%20%231.txt`, which is the object key `<result path key>/out #1.txt`. The default job `result_path` is `gcs_prefix` joined with the percent-encoded job name.
+- **GCS mounts** (`WorkPools.gcs_mounts[].gcs_path`) are validated against a stricter pattern (`[A-Za-z0-9_.-]` path segments) and passed to Batch as-is, so they never contain escapes.
+
+Anything that builds a `gs://` URL outside sprinkles from a bucket and key (e.g. a client recording `GCSFileSource` locations) must percent-encode the key the same way, or at least encode `%`, `#` and `?`.
 
 Files staged into `files_to_localize`/`files_to_localize_manifest` at submission time are deduplicated and uploaded to GCS via the `tempspace` package (`cli/tempspace/`), a self-expiring content-addressed store built on top of an `ObjStore`; see [`self-expiring-CAS.md`](../../self-expiring-CAS.md) for the mechanism. This is a GCS-side concern only — it introduces no Firestore collection or Pub/Sub topic.
 

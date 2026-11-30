@@ -6,9 +6,10 @@ This document specifies the REST API for the Sprinkles v100 dashboard backend. I
 
 ## Overview
 
-- **Base URL prefix**: `/api/v1`
-- **Default port**: `8080`
-- **CORS**: All origins permitted for `GET`, `POST`, and `OPTIONS`
+- **Base URL prefix**: `/api/v1`. With `--prefix <path>` (on `sprinkles dev dashboard-backend` and `sprinkles dev serve`), every route, API and UI alike, moves under that path, e.g. `/sprinkles/api/v1/...`, for running behind a reverse proxy.
+- **Default port**: `8080` (`--addr`, default `:8080`)
+- **Routing**: routes are registered in `NewDashboardHandler` (`cli/dev/dashboard_backend.go`). An unmatched path under `/api/` gets a JSON `404 NOT_FOUND`. Every other path serves the embedded dashboard UI, with a fallback to `index.html` for client-side routes.
+- **CORS**: All origins permitted for `GET`, `POST`, `PATCH`, `DELETE` and `OPTIONS` (headers `Content-Type`, `Authorization`). Every `OPTIONS` preflight is answered with `204` before authentication.
 - **Auth**: Every request under `/api/v1/*` requires `Authorization: Bearer <api-key>`, validated by `apiKeyAuthMiddleware` against the `APIKeys` Firestore collection (see [`APIKeys`](datamodel.md#apikeys) in `datamodel.md`), with a 10-minute in-memory cache so Firestore isn't hit on every request. A missing or invalid key gets `403 FORBIDDEN`. Keys are issued out-of-band via the `sprinkles add-api-key` CLI command, not through this API. The authenticated user is recorded and auto-attached as a `user=<name>` label on jobs submitted via `POST /api/v1/job`.
 
   This is unrelated to the separate GCP-service-account mechanism used only by `POST /api/v1/subscriptions`, which impersonates a configured service account to mint a short-lived token scoped to Pub/Sub for client-side event streaming.
@@ -89,13 +90,13 @@ Get a single workpool's configuration and current status.
   "sprinkles_worker_gcs_path": "string",
   "resources": [{ "name": "string", "value": "float64" }],
   "empty_volumes": [
-    { "mount_point": "string", "type": "string", "size_in_gb": "integer" }
+    { "mountPoint": "string", "type": "string", "sizeInGB": "integer" }
   ],
   "gcs_mounts": [
     {
-      "mount_path": "string",
-      "gcs_path": "string",
-      "mount_options": ["string"]
+      "mountPath": "string",
+      "gcsPath": "string",
+      "mountOptions": ["string"]
     }
   ],
   "accelerators": [{ "type": "string", "count": "integer" }],
@@ -113,6 +114,8 @@ Get a single workpool's configuration and current status.
   "expiry": "RFC3339 timestamp"
 }
 ```
+
+The entries of `empty_volumes` and `gcs_mounts` use camelCase keys, unlike the rest of this response, because they serialize the shared `EmptyVolume`/`GCSMount` structs whose JSON tags match the submit request. `project_id` is the project the workpool's Batch jobs run in, which `POST /api/v1/job` sets to the backend's own project when the submission omits it. Workpools created before that default existed have an empty `project_id`, which also means the backend's project.
 
 **Errors**: `404` if not found.
 
@@ -166,7 +169,60 @@ A negative value for any field is rejected with `400`. Note `0` is meaningful an
 
 **Firestore**: one transaction on `WorkPools/{workpool_id}` — reads the doc (404 if missing), then updates only the fields present in the request body.
 
-Note: `WorkPoolSummary`'s own copy of `max_preemptible_worker_attempts` is a snapshot taken once at first write and intentionally never updated thereafter (see the `WorkPoolSummary` section above) — this endpoint does not touch it, since provisioning always reads the live value from `WorkPools` directly.
+Note: `WorkPoolSummary`'s own copy of `max_preemptible_worker_attempts` is a snapshot taken once at first write and intentionally never updated thereafter (see `WorkPoolSummary` in `datamodel.md`) — this endpoint does not touch it, since provisioning always reads the live value from `WorkPools` directly.
+
+---
+
+### `POST /api/v1/workpool/{workpool_id}/reset`
+
+Clear a `halted` workpool back to `ok` so provisioning resumes (`monitor.ResetHaltedWorkPool`). The reset time is recorded as `halt_reset_at` on the workpool's state, so batch failures from before the reset don't count toward the next halt decision. If the workpool isn't halted, nothing changes.
+
+**Path parameters**: `workpool_id` — required. **Request body**: none.
+
+**Response** `200 OK`:
+
+```json
+{
+  "workpool_id": "string",
+  "previous_state": "string (idle | ok | unhealthy | halted)",
+  "new_state": "string (ok if previous_state was halted, otherwise equal to previous_state)"
+}
+```
+
+**Errors**: `404 NOT_FOUND` if the workpool doesn't exist. `500 INTERNAL_ERROR` on a Firestore failure.
+
+**Firestore**: reads the workpool through `monitor.FirestoreWorkPoolStore`, and when it is halted saves its state (`state = ok`, `halt_reset_at = now`) to `WorkPoolSummary/{workpool_id}`.
+
+---
+
+### `POST /api/v1/workpool/{workpool_id}/terminate`
+
+Shut a workpool down completely. In order:
+
+1. **Halt** the workpool (unless it is already halted), so the monitor stops provisioning replacement batches while the remaining steps run. If this write fails, the request fails with `500` and nothing else is done. The workpool goes back to `idle` once everything has drained, and a manual `reset` also clears the halt.
+2. **Kill every job** that still has a `pending`, `claimed`, `running` or `writing` task in the workpool, using the same mechanism as [`POST /api/v1/job/{job_id}/cancel`](#post-apiv1jobjob_idcancel) (`KillJobWithClients`).
+3. **Terminate every `pending`/`started` batch** in the workpool: calls the Batch API to terminate the GCP Batch job (skipped for a batch that has no `job_id` yet), then marks the `BatchAPIRequests` doc `status = terminated`, `termination_reason = "Workpool terminated by operator"`.
+
+A failure on one job or batch doesn't stop the rest. It is reported in `errors` and the response is still `200`.
+
+**Path parameters**: `workpool_id` — required. **Request body**: none.
+
+**Response** `200 OK`:
+
+```json
+{
+  "workpool_id": "string",
+  "killed_jobs": "integer",
+  "terminated_batches": "integer",
+  "errors": ["string (omitted when empty)"]
+}
+```
+
+**Errors**: `404 NOT_FOUND` if the workpool doesn't exist. `500 INTERNAL_ERROR` if the workpool can't be read, the Batch API client can't be created, or the halt can't be saved.
+
+**Firestore**: `WorkPoolSummary/{workpool_id}` (state); `Tasks` query `workpool_id == {id} && status in (pending, claimed, running, writing)` projected to `job_id`; the cancel writes for each job; `BatchAPIRequests` query `workpool_id == {id} && status in (pending, started)` and one save per batch.
+
+**Pub/Sub**: one `kill_job` message to `sprinkles-worker-in` per killed job.
 
 ---
 
@@ -246,6 +302,8 @@ Get the current mutable counters for a workpool — the same data joined into `G
 }
 ```
 
+Each of the four count arrays is `null` rather than `[]` when there are no entries. The same applies to each entry of `summary-history` below.
+
 **Errors**: `404` if no `WorkPoolSummary` document exists yet for this workpool.
 
 **Firestore**: `WorkPoolSummary/{workpool_id}` — key lookup.
@@ -301,19 +359,23 @@ Submit a new job. Creates the `WorkPool` (if it doesn't already exist), the `Job
   "filesToLocalize": [
     /* FileToLocalize, prepended to every task's own filesToLocalize */
   ],
+  "filesToLocalizeManifest": "string (optional gs:// path; see below)",
   "labels": [{ "name": "string", "value": "string" }],
+  "resultPath": "string (optional gs:// prefix; see below)",
   "tasks": [
     {
       "filesToLocalize": [
         /* FileToLocalize */
       ],
+      "filesToLocalizeManifest": "string (optional gs:// path; see below)",
       "image": "string (required)",
-      "command": ["string", "... (required, non-empty)"]
+      "command": ["string", "... (required, non-empty)"],
+      "destination": "string (optional; overrides this task's result_path)"
     }
   ],
   "workpool": {
     "id": "string (optional; see below)",
-    "projectID": "string (optional; must match ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ if set)",
+    "projectID": "string (default: the backend's own project; must match ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ if set)",
     "machineType": "string (required)",
     "bootDiskSizeGb": "integer (default: 50)",
     "bootDiskType": "string (default: pd-balanced)",
@@ -332,7 +394,7 @@ Submit a new job. Creates the `WorkPool` (if it doesn't already exist), the `Job
     ],
     "region": "string (default: SprinklesConfig.region)",
     "zones": ["string"],
-    "serviceAccount": "string (default: SprinklesConfig.service_account)",
+    "serviceAccount": "string (default: SprinklesConfig.service_account, or sprinkles-worker@{projectID}.iam.gserviceaccount.com when projectID is another project)",
     "labels": [{ "name": "string", "value": "string" }],
     "accelerators": [{ "type": "string", "count": "integer" }],
     "provisionMode": "string: spot|normal|flex (default: spot)",
@@ -340,14 +402,24 @@ Submit a new job. Creates the `WorkPool` (if it doesn't already exist), the `Job
     "maxPreemptibleWorkerAttempts": "integer (default: 1)",
     "maxWorkersPerRequest": "integer (default: 25)",
     "vmShutdownGracePeriodSec": "integer (default: 600)",
-    "maxZombiesBeforeAbort": "integer (default: 5)",
-    "maxConsecutiveFailedBatches": "integer (default: 5)",
+    "maxZombiesBeforeAbort": "integer (default: 3)",
+    "maxConsecutiveFailedBatches": "integer (default: 3)",
     "lingerTimeSec": "integer (default: 600)"
   }
 }
 ```
 
-The decoder rejects unknown fields (`400`), at any nesting level.
+The decoder rejects unknown fields (`400`), at any nesting level. A `FileToLocalize` is `{"source": "string (gs:// URL)", "destination": "string", "is_executable": "boolean"}`; note the snake_case `is_executable`. Every `gs://` URL in the request has a percent-encoded object key (a literal `#` is `%23`, `%` is `%25`). `source` and `filesToLocalizeManifest` may pin an object generation as `gs://bucket/key#<generation>`. See [`gs://` URLs](datamodel.md#gs-urls) in `datamodel.md`. Every URL is checked at submission: a malformed one (a stray `%`, a non-numeric `#` suffix, a non-`gs://` `source`) or a generation on `resultPath`/`destination` is a `400`. The default `result_path` percent-encodes the job name: a job named `my job` lands at `{gcs_prefix}/my%20job`.
+
+Both the workpool's `resources` and the job's `resources` get a `{"name": "slots", "value": 1}` entry added if they don't already list `slots`. Defaults are applied to the workpool spec before its ID and `workpool_spec_hash` are computed. A field set to `0` or `""` counts as omitted and gets the default, so `maxWorkerCount: 0` can't be submitted (use `PATCH /workpool/{id}` afterwards to pause a pool).
+
+**Large file lists: `filesToLocalizeManifest`.** `filesToLocalize` is stored inline on every task document, and the job-level list is copied onto every task. Firestore limits a document to 1 MiB, so a task that localizes thousands of files (a gather step, say) can exceed it. Use a manifest for those: upload a JSON array of `FileToLocalize` to GCS and pass its `gs://` path as `filesToLocalizeManifest`, either per task or once at the top level. A top-level manifest is stored on every task that doesn't set its own. It is the equivalent of a large job-level `filesToLocalize` without the per-task copies. Before running a task, the worker downloads the manifest and localizes its entries in addition to the task's inline `filesToLocalize` (`resolveFilesToLocalize` in `cli/worker.go`). Rules:
+
+- The path must be a valid `gs://` object URL (`400` otherwise). That's the only scheme the worker's transfer client reads. Like any source, it may pin a generation (`…/manifest.json#<generation>`).
+- A task holds a single manifest path, so setting `filesToLocalizeManifest` on both the job and a task is a `400`. Put the job-wide entries into each task's manifest instead.
+- The manifest isn't read or checked at submission. A missing or malformed manifest fails the task when a worker picks it up. The object must still exist when the task runs, including when it is retried later.
+- `sprinkles submit` stages local `source` paths found in `filesToLocalize`, but doesn't look inside a manifest. Every `source` in a manifest must already be a `gs://` URL.
+- A retry compares only task count and commands, so a resubmission with a different manifest still retries the existing job, and its tasks keep the old manifest path.
 
 `accelerators` lists GPU accelerator types to attach to each worker VM, e.g. `[{"type": "nvidia-tesla-t4", "count": 1}]`. Machine types in the A2/A3/A4/G2/G4 families have GPUs pre-attached and need no explicit `accelerators` entry; N1 machine types need one. Omitting `accelerators` (or passing an empty list) requests no GPU. Whichever way GPU use is determined, the workpool's boot disk image is always Batch's `batch-debian` image (not `batch-cos`) and `install_gpu_drivers` is set on the Batch job whenever a GPU is in use — see `machineTypeHasGPU`/`CreateJob` in `cli/monitor/batch_api.go`.
 
@@ -363,7 +435,7 @@ If `workpool.id` is omitted, it's derived deterministically as `"wp-" + sha256(c
 
 The authenticated caller's user (from the API-key auth middleware) is auto-appended as a `user=<name>` label — not something the client sends explicitly.
 
-An optional top-level `"resultPath"` (a `gs://` prefix) sets the job's `result_path`; if omitted it defaults to `{SprinklesConfig.gcs_prefix}/{name}`. Task `result_path`/`log_path` are derived as `{job result_path}/{task_index}` and `.../{task_index}/stdout.txt`; a task's explicit `destination` overrides its `result_path`.
+An optional top-level `"resultPath"` (a `gs://` prefix, trailing `/` stripped) sets the job's `result_path`; if omitted it defaults to `{SprinklesConfig.gcs_prefix}/{name}`. Task `result_path`/`log_path` are derived as `{job result_path}/{task_index}` and `.../{task_index}/stdout.txt`; a task's explicit `destination` overrides its `result_path`.
 
 **Retry of an existing job.** A job's identity is its `result_path`. If a live (unexpired) job already has the same `result_path`, this request is a **retry** of that job rather than a new submission:
 
@@ -379,14 +451,14 @@ If no live job matches, a new job is created. Its tasks may still be skipped by 
 {
   "id": "string (the new job_id, or the existing job_id on a retry)",
   "retried": "boolean (omitted unless true)",
-  "resetTasks": "integer (retry only: number of tasks put back to pending)",
+  "resetTasks": "integer (retry only: number of tasks put back to pending; omitted when 0)",
   "warning": "string (retry only, optional; e.g. the workpool is halted)"
 }
 ```
 
-**Errors**: `400 BAD_REQUEST` for any validation failure (missing `name`/`machineType`/`image`/`command`, malformed `projectID`, empty `tasks`, unknown JSON fields, invalid resolved workpool ID). `409 CONFLICT` if the submission matches an existing job's `result_path` but not its task count or commands. `500 INTERNAL_ERROR` for a Firestore write failure at any of the four writes described above. A failure to publish the `job_created` event is logged but does **not** fail the request — the monitor's periodic poll picks up the job regardless.
+**Errors**: `400 BAD_REQUEST` for any validation failure (missing `name`/`machineType`/`image`/`command`, malformed `projectID`, empty `tasks`, `provisionMode` not one of `spot`/`normal`/`flex`, a malformed `gs://` URL in `filesToLocalize[].source`, `filesToLocalizeManifest`, `resultPath` or `destination` (see [`gs://` URLs](datamodel.md#gs-urls)), a manifest set on both the job and a task, unknown JSON fields, invalid resolved workpool ID). `409 CONFLICT` if the submission matches an existing job's `result_path` but not its task count or commands. `500 INTERNAL_ERROR` for a Firestore write failure at any of the four writes described above. A failure to publish the `job_created` event is logged but does **not** fail the request — the monitor's periodic poll picks up the job regardless.
 
-**Firestore**: `Set` on `WorkPools/{workpool_id}`; then, in one transaction, `Set` on `Jobs/{job_id}` and one `Set` per task on `Tasks/{task_id}`; then `Create` on `JobSummary/{job_id}`.
+**Firestore**: `Jobs` query `result_path == {result_path}` (plus a `JobSummary` lookup per live candidate to skip deleted jobs) to detect a retry; then `Set` on `WorkPools/{workpool_id}`; then, in one transaction, `Set` on `Jobs/{job_id}` and one `Set` per task on `Tasks/{task_id}`; then `Create` on `JobSummary/{job_id}`.
 
 **Pub/Sub**: publishes `job_created` to `sprinkles-events`.
 
@@ -402,7 +474,7 @@ List job summaries with optional time range filtering. Summaries are read from t
 - `before` — optional RFC3339 timestamp; return only jobs where `created_at <= before`
 - `workpool_id` — optional; filter to a specific workpool
 
-**Response** `200 OK` — array of JobSummaryResponse:
+**Response** `200 OK` — array of JobSummaryResponse, newest `created_at` first:
 
 ```json
 [
@@ -671,11 +743,13 @@ Get a single task's current state and metadata.
   "status": "string (pending | claimed | running | writing | success | error | failed | killed)",
   "command": ["string"],
   "docker_image": "string",
-  "result_path": "string (GCS path, e.g. gs://bucket/path) | null",
-  "log_path": "string (GCS path) | null",
-  "owning_worker_id": "string | null",
-  "failure_reason": "string | null",
+  "result_path": "string (GCS path, e.g. gs://bucket/path), omitted if empty",
+  "log_path": "string (GCS path), omitted if empty",
+  "owning_worker_id": "string, omitted if empty",
+  "failure_reason": "string, omitted if empty",
   "labels": [{ "name": "string", "value": "string" }],
+  "found_prior_result": "boolean, omitted unless true (task was skipped because a successful task_summary.json already existed)",
+  "files_to_localize_manifest": "string (gs:// path), omitted if the task has no manifest",
   "vm_console_url": "string | omitted (GCP console link for the owning worker's VM; see below)",
   "exit_code": "integer, omitted for pending/active tasks",
   "resource_usage": {
@@ -750,6 +824,7 @@ Entries are a discriminated union: `content` is populated for `log_update`, and 
         "task_id": "string",
         "type": "metric_update",
         "timestamp": "RFC3339 timestamp",
+        "expiry": "RFC3339 timestamp",
         "metric_schema": "integer",
         "seq": "integer (0-based sample index within the task)",
         "final": "boolean (true for the single post-exit sample)",
@@ -773,7 +848,7 @@ Entries are a discriminated union: `content` is populated for `log_update`, and 
             "total_bytes": "integer",
             "used_bytes": "integer"
           }
-        ],
+        ] /* omitted if empty */,
 
         "container_memory_current_bytes": "integer, omitted if unavailable",
         "container_memory_peak_bytes": "integer, omitted if unavailable",
@@ -804,7 +879,7 @@ Entries are a discriminated union: `content` is populated for `log_update`, and 
 }
 ```
 
-`next_after` is always present and is the timestamp of the last returned entry (or `now` when the result is empty). Use it as the `after` parameter of the next call to poll for new entries.
+`next_after` is always present, formatted RFC3339 with nanoseconds, and is the timestamp of the last returned entry (or `now` when the result is empty). Use it as the `after` parameter of the next call to poll for new entries.
 
 **Conventions clients must handle:**
 
@@ -814,7 +889,7 @@ Entries are a discriminated union: `content` is populated for `log_update`, and 
 - **Check `metric_schema`.** `TaskLog` entries live for 7 days, so after a worker rollout the collection contains both old and new layouts. A client that decodes an old sample into the current shape sees all zeros — a container that apparently used no CPU — so mismatched schemas must be skipped rather than displayed. The server already skips them; clients holding cached entries should too.
 - **A very short task yields exactly one entry**, with `final: true` and `seq: 0`, since it finished before the first periodic sample. Charts should handle a single-point series.
 
-**Errors**: `400` for malformed `after` timestamp.
+**Errors**: `400` for malformed `after` timestamp. `500 INTERNAL_ERROR` if a `metric_update` document with the current `metric_schema` fails to decode. Documents with a different `metric_schema` are skipped with a log line, and don't cause an error.
 
 **Firestore**: `TaskLog` — query `task_id == {task_id}` with `timestamp > after`, ordered by `timestamp` asc; `type == {type}` is pushed into the Firestore query only when `types` selects exactly one value, otherwise multiple types are filtered client-side (Firestore has no `in` query used here).
 
@@ -1005,7 +1080,9 @@ Create a new subscription to the `sprinkles-events` Pub/Sub topic.
 
 The subscription auto-expires after 24 hours. The `authorization_token` is a short-lived credential scoped to `https://www.googleapis.com/auth/pubsub`, generated by impersonating a dashboard service account.
 
-**Pub/Sub**: Creates subscription under `sprinkles-events` topic with a 24-hour TTL and 10-second ack deadline. If `types` is provided, applies a server-side filter: `attributes.type = "t1" OR attributes.type = "t2" ...`.
+**Errors**: `500 INTERNAL_ERROR` if the subscription can't be created, or the token can't be generated (e.g. `SprinklesConfig.subscriber_sa` is empty). In the token case the new subscription is deleted again.
+
+**Pub/Sub**: Creates subscription `sprinkles-dash-{24 hex chars}` under the `sprinkles-events` topic, with a 24-hour expiration TTL and message retention and a 10-second ack deadline. If `types` is provided, applies a server-side filter: `attributes.type = "t1" OR attributes.type = "t2" ...`. `pull_url`/`ack_url` are `https://pubsub.googleapis.com/v1/projects/{project}/subscriptions/{id}:pull` / `:acknowledge`.
 
 ---
 
@@ -1018,6 +1095,8 @@ Delete a previously-created subscription.
 - `subscription_id` — required
 
 **Response** `204 No Content`
+
+**Errors**: `404 NOT_FOUND` if the subscription doesn't exist. `500 INTERNAL_ERROR` on any other Pub/Sub failure.
 
 ---
 
@@ -1035,7 +1114,7 @@ List active worker records for a workpool.
 
 **Query parameters**:
 
-- `status` — optional; filter by `started` or `stopped` (default: `started`)
+- `status` — optional; `started` (default), `stopped`, or `all` for no status filter. Any other value is passed through as an equality filter, and so usually returns an empty list.
 
 **Response** `200 OK` — array of WorkerRecord:
 
@@ -1053,7 +1132,7 @@ List active worker records for a workpool.
 ]
 ```
 
-**Firestore**: `Workers` — query `workpool_id == {workpool_id}` and optionally `status == {status}`.
+**Firestore**: `Workers` — query `workpool_id == {workpool_id}`, plus `status == {status}` unless `status=all`.
 
 > **New endpoint**: The old API had no direct worker listing. This endpoint is new and made possible by the `Workers` collection added in v100.
 
@@ -1075,13 +1154,108 @@ Get a single worker record.
 
 ---
 
+## Server and Monitor Status
+
+These endpoints describe the backend process itself rather than any Firestore entity. Error log and poller statistics are in-memory, so they reset when the process restarts. They have content only when the dashboard backend runs in the same process as the monitor (`sprinkles dev serve`). Under a standalone `sprinkles dev dashboard-backend`, the error log is always empty and `monitor/status` reports `available: false`.
+
+### `GET /api/v1/version`
+
+**Response** `200 OK`: `{ "version": "string" }`, the running binary's version (`dev.Version`).
+
+---
+
+### `GET /api/v1/config`
+
+The `SprinklesConfig/default` document as loaded at backend startup, read-only. A change to the Firestore document isn't reflected here until the backend restarts.
+
+**Response** `200 OK` (note the camelCase keys; the Firestore fields are snake_case):
+
+```json
+{
+  "gcsPrefix": "string",
+  "subscriberSA": "string",
+  "sprinklesWorkerGCSPath": "string",
+  "serviceAccount": "string",
+  "region": "string",
+  "zones": ["string"]
+}
+```
+
+---
+
+### `GET /api/v1/errors`
+
+Recent errors from the monitor's background pollers (`monitor.ErrorLog`), so failures can be inspected without access to process logs. Holds the newest 2000 entries (`DefaultErrorLogCapacity`), oldest first.
+
+**Response** `200 OK`:
+
+```json
+{ "errors": [{ "timestamp": "RFC3339 timestamp", "message": "string" }] }
+```
+
+---
+
+### `GET /api/v1/errors/latest`
+
+Just the newest error's timestamp, so the UI can cheaply poll for "new errors since you last looked".
+
+**Response** `200 OK`: `{ "latest_timestamp": "RFC3339 timestamp | null" }` (`null` when the log is empty).
+
+---
+
+### `GET /api/v1/monitor/status`
+
+What the monitor's background pollers have been doing, from its in-memory `monitor.PollerStats`.
+
+**Response** `200 OK`:
+
+```json
+{
+  "available": "boolean (false when no monitor runs in this process; the other fields are then empty/null)",
+  "started_at": "RFC3339 timestamp | null",
+  "pollers": [
+    {
+      "name": "string",
+      "max_interval_seconds": "float64",
+      "runs": "integer",
+      "notification_runs": "integer (runs triggered by a Pub/Sub notification)",
+      "timer_runs": "integer (runs triggered by the poll interval)",
+      "failures": "integer",
+      "consecutive_failures": "integer",
+      "last_started": "RFC3339 timestamp | null",
+      "last_finished": "RFC3339 timestamp | null",
+      "last_success": "RFC3339 timestamp | null",
+      "last_duration_ms": "integer",
+      "last_error": "string",
+      "last_error_at": "RFC3339 timestamp | null",
+      "last_skipped": "RFC3339 timestamp | null (last run skipped because every workpool was idle; a poller that is only skipping is idle, not stalled)",
+      "counters": { "<name>": "integer" }
+    }
+  ],
+  "firestore_calls": [
+    {
+      "poller": "string",
+      "collection": "string",
+      "op": "string (get | query | aggregate | write | delete | listen | transaction | other)",
+      "calls": "integer (RPCs)",
+      "docs": "integer (documents read, i.e. billed reads, or written/deleted)"
+    }
+  ],
+  "firestore_calls_since": "RFC3339 timestamp | null"
+}
+```
+
+`firestore_calls` counts only the monitor's own Firestore traffic, not the dashboard backend's, since `firestore_calls_since`. Zero timestamps are rendered as `null`. `pollers` and `firestore_calls` are always arrays, never `null`.
+
+---
+
 ## Data Model Inconsistencies and Gaps
 
 This section summarises capabilities present in the old dashboard that cannot be directly implemented from the v100 data model without additions.
 
 ### Missing: WorkPool-level VM status detail
 
-The old `ClusterStatus` document tracked per-pool VM-level detail: `instanceInUseCount`, `idleInstanceCount`, `orphanedTaskCount`, `preemptableInstanceCount`, `nonPreemptableInstanceCount`, along with a classification of failed batch submissions. This is now implemented: the `WorkPoolSummary` collection (not `WorkPools`, which only carries the immutable `state`/`state_message`/`last_incident_at`/`incident_count` roll-up via the join in `GET /api/v1/workpool/{workpool_id}`) carries per-state VM/batch/task counts, exposed via `GET /api/v1/workpool/{workpool_id}/summary` and its history via `GET /api/v1/workpool/{workpool_id}/summary-history`.
+The old `ClusterStatus` document tracked per-pool VM-level detail: `instanceInUseCount`, `idleInstanceCount`, `orphanedTaskCount`, `preemptableInstanceCount`, `nonPreemptableInstanceCount`, along with a classification of failed batch submissions. This is now implemented: the `WorkPoolSummary` collection carries per-state VM/batch/task counts along with the mutable `state`/`state_message`/`last_incident_at`/`incident_count` fields. `WorkPools` holds only configuration, and the state fields are joined in by `GET /api/v1/workpools` and `GET /api/v1/workpool/{workpool_id}`. The counts are exposed via `GET /api/v1/workpool/{workpool_id}/summary` and its history via `GET /api/v1/workpool/{workpool_id}/summary-history`.
 
 **Workaround, if finer detail than `WorkPoolSummary` provides is ever needed**: the `/workpool/{workpool_id}/batches` endpoint exposes raw `BatchAPIRequests` data. VM-level counts beyond what `WorkPoolSummary` tracks would still require querying the GCP Compute or Batch API at request time, as in the original backend.
 

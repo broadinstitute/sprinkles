@@ -1,24 +1,33 @@
-Instead of having a seperate "hidden" property, add "deleted" status. Only jobs which are terminated can transition to deleted.
+GCS generation pinning. GCSFileSource records a generationID, but sprinkles downloads source without a generation. If the object is overwritten between get_source and task start, the task sees different content than the cache key says. dsub has the same gap. Would sprinkles accept gs://b/o#<generation>, or a generation field on FileToLocalize?
 
-When a poller writes out a problem no where to see it from the UI (partially fixed)
+Everything in the work dir gets uploaded, including scratch and intermediate files. That's fine for correctness, but it could be slow and costly for jobs that write large temp files. Is an upload allow-list (e.g. outputs: [paths] per task) something sprinkles would add? We know exactly which files we want.
 
-Job page is still awkward. Something like "show active jobs and jobs which recently completed. Recent could be the last 20 jobs, or last hour" would be a better default
+Workpool reuse. With no explicit workpool.id, the ID is a hash of the spec, so the same config reuses the same pool. That seems ideal for us, since one runtime config maps to one pool. Is there anything to watch for, e.g. a pool stuck halted after earlier failures, which would make our job hang? Should the runtime check GET /workpool/{id} state while waiting and fail fast if it's halted?
 
-The re-try job thing is a nuisance in development. Maybe only enable for prod runs? 
+If we have a series of jobs flow in, the workpool gets stuck at 1 worker.
 
-finding job which is re-tryable is not checking to see if job is visible.
+What happens is:
+1. a job of 5 tasks is submitted, and so the workpool creates a request for 5 workers.
+2. workers run tasks and all but 1 exit
+3. A second job comes in wanting another 5 workers.
+4. Resizer sees that there is a batch job request for 5 workers, so it does nothing, when what we want it to do is make a second request for 4 more workers.
 
-Need a "retry" button the UI for re-running failed/complete with error tasks. (And corresponding API endpoint) (may have been done? need to check)
+To fix this, I think we somehow need to adjust the "Expected VM" count down whenever a worker terminates.
+
+Eventually, when the workpool fully terminates, the problem will resolve itself.
+
+----
+
+Job page is still awkward. Something like "show active jobs and jobs which recently completed. Recent could be the last 20 jobs, or "last hour" would be a better default.
+
+The re-try job thing is a nuisance in development. Maybe only enable for prod runs?  ( I don't recall what this is referring to )
 
 Add flag to control streaming of logs. (Check on firestore costs)
 
-Would be nice to have a "delete" job rather than hide. (Should only work on jobs in a terminal state)
-
 ## Low priority
 
-Phase 3 of retry: (Optimization) We can short circuit a few steps. Primarily we can test to see if the job was run in its entirity. If so, just create a syntentic job was no tasks and report success. Also could put a check of GCS files into re-submission logic and only create new tasks for tasks which did not complete successfully.
+Phase 3 of retry: (Optimization) We can short circuit a few steps. Primarily we can test to see if the job was run in its entirity. If so, just create a synthentic job was no tasks and report success. Also could put a check of GCS files into re-submission logic and only create new tasks for tasks which did not complete successfully.
 
 Add support for custom metrics? (probably best to skip... but could be handy. Need motivating usecase to prototype)
-
 
 Would enable jobs to be able to periodically checkpoint. (Checkpointing directly to GCS would probably be better...) Regardless, this mechanism would be helpful for detecting expired tasks which actually already have been run.
