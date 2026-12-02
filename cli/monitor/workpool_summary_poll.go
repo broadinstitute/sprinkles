@@ -94,13 +94,18 @@ func (a *Monitor) updateWorkPoolSummary(ctx context.Context, ws *WorkPoolWithSta
 		if active {
 			activeBatchCount++
 		}
+		// A batch stays started until its last VM finishes, so subtract VMs
+		// whose workers have already exited; otherwise they'd show up on the
+		// dashboard as pending (expected - started) forever. Matches the
+		// provisioning poll's requestedCount.
+		remaining := max(0, b.ExpectedVMCount-b.ExitedVMCount)
 		if b.Preemptible {
 			preemptibleBatchIDs[b.BatchID] = true
 			if active {
-				expectedPreemptible += b.ExpectedVMCount
+				expectedPreemptible += remaining
 			}
 		} else if active {
-			expectedNonpreemptible += b.ExpectedVMCount
+			expectedNonpreemptible += remaining
 		}
 	}
 

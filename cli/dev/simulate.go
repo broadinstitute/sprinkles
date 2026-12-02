@@ -490,10 +490,15 @@ func simComputeWorkPoolSummary(ctx context.Context, workpoolID string, batchStor
 	batchStatusMap := make(map[string]int)
 	batchPreemptible := make(map[string]bool)
 	for _, b := range batches {
-		if b.Preemptible {
-			expectedPreemptible += b.ExpectedVMCount
-		} else {
-			expectedNonPreemptible += b.ExpectedVMCount
+		// Mirror monitor.updateWorkPoolSummary: only active batches count, and
+		// VMs whose workers already exited are not expected anymore.
+		if b.Status == monitor.BatchStatusPending || b.Status == monitor.BatchStatusStarted {
+			remaining := max(0, b.ExpectedVMCount-b.ExitedVMCount)
+			if b.Preemptible {
+				expectedPreemptible += remaining
+			} else {
+				expectedNonPreemptible += remaining
+			}
 		}
 		if b.Unhealthy {
 			unhealthyCount++
