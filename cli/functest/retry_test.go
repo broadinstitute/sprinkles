@@ -265,6 +265,85 @@ func TestSubmitJob_ResubmissionRetriesExistingJob(t *testing.T) {
 	}
 }
 
+// TestSubmitJob_LargeJobAndResumingPartialWrite submits a job with more tasks
+// than Firestore's old 500-writes-per-commit limit, checks that the JobSummary
+// records task_count, then simulates a submission that died part
+// way by deleting some tasks: resubmitting writes back exactly the missing
+// ones, under the same IDs, without touching the tasks that remained.
+func TestSubmitJob_LargeJobAndResumingPartialWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	env := newRetryEnv(t, ctx)
+
+	const n = 1200
+	name := "large-" + randomSuffix()
+	cmds := make([][]string, n)
+	for i := range cmds {
+		cmds[i] = []string{"echo", fmt.Sprint(i)}
+	}
+
+	status, out := env.post(t, "/api/v1/job", submitBody(name, cmds))
+	if status != http.StatusOK {
+		t.Fatalf("submit: want 200, got %d: %v", status, out)
+	}
+	jobID := out["id"].(string)
+
+	queue := sprinkles.NewFirestoreTaskQueue(env.fs, nil)
+	tasks, err := queue.ListTasksForJob(ctx, jobID)
+	if err != nil || len(tasks) != n {
+		t.Fatalf("listing tasks: %v (%d, want %d)", err, len(tasks), n)
+	}
+	idByIndex := make(map[int]string, n)
+	for _, task := range tasks {
+		idByIndex[task.TaskIndex] = task.TaskID
+	}
+	snap, err := env.fs.Collection("JobSummary").Doc(jobID).Get(ctx)
+	if err != nil {
+		t.Fatalf("getting job summary: %v", err)
+	}
+	if tc, _ := snap.DataAt("task_count"); tc != int64(n) {
+		t.Errorf("job summary task_count: want %d, got %v", n, tc)
+	}
+
+	// Simulate a submission that died part way: drop the last 300 tasks, and
+	// mark a surviving one as claimed to check it is left alone.
+	for i := n - 300; i < n; i++ {
+		if _, err := env.fs.Collection(sprinkles.TaskCollection).Doc(idByIndex[i]).Delete(ctx); err != nil {
+			t.Fatalf("deleting task %d: %v", i, err)
+		}
+	}
+	if _, err := env.fs.Collection(sprinkles.TaskCollection).Doc(idByIndex[0]).Update(ctx, []firestore.Update{{Path: "status", Value: sprinkles.StatusClaimed}}); err != nil {
+		t.Fatalf("claiming task 0: %v", err)
+	}
+
+	status, out = env.post(t, "/api/v1/job", submitBody(name, cmds))
+	if status != http.StatusOK || out["id"] != jobID || out["retried"] != true {
+		t.Fatalf("resubmit: want retry of %s, got %d: %v", jobID, status, out)
+	}
+	tasks, err = queue.ListTasksForJob(ctx, jobID)
+	if err != nil || len(tasks) != n {
+		t.Fatalf("listing tasks after resubmit: %v (%d, want %d)", err, len(tasks), n)
+	}
+	for _, task := range tasks {
+		if task.TaskID != idByIndex[task.TaskIndex] {
+			t.Errorf("task %d: want ID %s, got %s", task.TaskIndex, idByIndex[task.TaskIndex], task.TaskID)
+		}
+		want := sprinkles.StatusPending
+		if task.TaskIndex == 0 {
+			want = sprinkles.StatusClaimed
+		}
+		if task.Status != want {
+			t.Errorf("task %d: want %s, got %s", task.TaskIndex, want, task.Status)
+		}
+	}
+
+	// A changed command in a task that still exists is still a conflict.
+	changed := append([][]string{{"echo", "CHANGED"}}, cmds[1:]...)
+	if status, out = env.post(t, "/api/v1/job", submitBody(name, changed)); status != http.StatusConflict {
+		t.Errorf("changed command: want 409, got %d: %v", status, out)
+	}
+}
+
 // TestSubmitJob_FilesToLocalizeManifest checks that a job-level manifest is
 // given to every task without its own, a task-level one wins for its task,
 // and setting both (or a non-gs:// path) is rejected.

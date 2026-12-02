@@ -52,7 +52,7 @@ One label name is reserved by convention (not a first-class field):
 
 ### `Tasks`
 
-One document per task. The document ID is the `task_id`.
+One document per task. The document ID is the `task_id`. Tasks submitted through the dashboard API get a deterministic `task_id` (a SHA-1 UUID of `{job_id}/{task_index}`), so writing a task again can't create a duplicate.
 
 | Field                        | Type             | Description                                                                                                                                                 |
 | ---------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -67,6 +67,7 @@ One document per task. The document ID is the `task_id`.
 | `log_path`                   | string           | GCS path where the command's stdout/stderr is uploaded after the command completes                                                                          |
 | `files_to_localize`          | []FileToLocalize | Files to download from GCS into the working directory before the command runs. Mutually exclusive with `files_to_localize_manifest`.                        |
 | `files_to_localize_manifest` | string           | GCS path of a manifest file listing files to localize; used instead of inline `files_to_localize` when the file list is too large to embed in the document. |
+| `env`                        | []EnvVar         | Environment variables set for the command; omitted when empty. Overrides variables of the same name from the image (or the worker, with `--no-docker`).     |
 | `labels`                     | []Label          | User-defined key/value pairs passed to the task at submission time                                                                                          |
 | `owning_worker_id`           | string           | ID of the worker that has claimed this task; empty when not claimed                                                                                         |
 | `failure_reason`             | string           | Human-readable reason for failure; populated when `status` is `failed`                                                                                      |
@@ -83,6 +84,13 @@ One document per task. The document ID is the `task_id`.
 | `source`        | string | GCS path of the file to download (e.g. `gs://bucket/path/file.txt`). The key is percent-encoded and may pin an object generation, `gs://bucket/path/file.txt#<generation>`; see [`gs://` URLs](#gs-urls) below. |
 | `destination`   | string | Relative path under the working directory where the file is written (e.g. `inputs/file.txt`) |
 | `is_executable` | bool   | If true, the file is made executable after download. Defaults to false if omitted.           |
+
+**EnvVar** (embedded object):
+
+| Field   | Type   | Description                                                                                              |
+| ------- | ------ | -------------------------------------------------------------------------------------------------------- |
+| `name`  | string | Variable name; matches `^[A-Za-z_][A-Za-z0-9_]*$` and is unique within the task (checked at submission) |
+| `value` | string | Variable value; may be empty, must not contain a NUL byte. Stored in plain text, so not for secrets.     |
 
 ### `gs://` URLs
 
@@ -554,6 +562,9 @@ Any question about job progress — "is this job still running?", "how many task
 | `state`        | string       | Rolled-up job state — see table below                                                                                                          |
 | `tasks`        | []StateCount | Task counts grouped by state; one entry per non-zero state                                                                                     |
 | `labels`       | []Label      | User-defined tags (copied from `Jobs.labels` at submission time and kept in sync with it — see the label mutation endpoint under `Jobs` above) |
+| `task_count`   | int          | Number of tasks the job was submitted with (copied from `Jobs.task_count`). `0` on summaries written before this field existed                 |
+
+**Tasks not yet written.** Submission writes `Jobs` and `JobSummary` first and then the tasks, in many commits (a large job doesn't fit in one), so a job can briefly have fewer `Tasks` documents than `task_count`, and keeps fewer if the submission fails part way until it is resubmitted (see **Retry** under `Jobs`). When recomputing, the monitor counts each missing task as `pending`, so the job can't look finished before all its tasks exist, or as `killed` if any of the job's tasks is `killed`, since then they will never run and the job must still be able to finish. A `task_count` of `0` disables this.
 
 **StateCount** (embedded object):
 

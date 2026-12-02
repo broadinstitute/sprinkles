@@ -466,6 +466,11 @@ type JobSummary struct {
 	State       JobStatus    `firestore:"state"`
 	Tasks       []StateCount `firestore:"tasks"`
 	Labels      []Label      `firestore:"labels"`
+	// TaskCount is the number of tasks the job was submitted with. Tasks are
+	// written after this summary, in many commits, so fewer task documents
+	// than this may exist (see withUnwrittenTasks). Zero on summaries written
+	// before this field existed, which disables that check.
+	TaskCount int `firestore:"task_count"`
 }
 
 // JobSummaryHistory is an append-only snapshot written each time the monitor

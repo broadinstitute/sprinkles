@@ -63,6 +63,7 @@ func (a *Monitor) updateJobSummary(ctx context.Context, summary *JobSummary) err
 	if err != nil {
 		return err
 	}
+	counts = withUnwrittenTasks(counts, summary.TaskCount)
 
 	newState := computeJobStatus(counts)
 	newTasks := taskCountsFromMap(counts)
@@ -102,6 +103,32 @@ func (a *Monitor) updateJobSummary(ctx context.Context, summary *JobSummary) err
 		}
 	}
 	return nil
+}
+
+// withUnwrittenTasks accounts for tasks a job was submitted with but whose
+// documents don't exist (yet). Submission writes the JobSummary first and the
+// tasks afterwards in many commits, so a large job is briefly short of tasks
+// while it's being written, and stays short if the submission failed part way
+// (until it is resubmitted, which writes the rest). Missing tasks count as
+// pending, so the job can't look finished before all its tasks exist, unless
+// the job has been killed: then they will never run, and count as killed so
+// the job can still finish. taskCount <= 0 (summaries from before task_count
+// was recorded) leaves counts alone.
+func withUnwrittenTasks(counts map[string]int, taskCount int) map[string]int {
+	written := 0
+	for _, n := range counts {
+		written += n
+	}
+	missing := taskCount - written
+	if missing <= 0 {
+		return counts
+	}
+	if counts["killed"] > 0 {
+		counts["killed"] += missing
+	} else {
+		counts["pending"] += missing
+	}
+	return counts
 }
 
 // computeJobStatus derives a JobStatus from a map of task status → count.

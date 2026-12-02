@@ -158,7 +158,7 @@ func executeTask(task *Task, resources Resources, completions chan<- taskComplet
 	}()
 }
 
-func executeDockerCommand(ctx context.Context, imageName string, command []string, workDir string, extraDockerArgs []string, tel *TaskEventLog) (*ResourceUsage, error) {
+func executeDockerCommand(ctx context.Context, imageName string, command []string, env []string, workDir string, extraDockerArgs []string, tel *TaskEventLog) (*ResourceUsage, error) {
 	if err := defaultDockerRegistryAuth.ensure(registryHostFromImage(imageName)); err != nil {
 		return nil, fmt.Errorf("configuring docker registry auth for %s: %w", imageName, err)
 	}
@@ -173,13 +173,21 @@ func executeDockerCommand(ctx context.Context, imageName string, command []strin
 	tel.SetContainer(containerName)
 
 	args := append([]string{"run", "--name", containerName, "-w", workDir}, extraDockerArgs...)
+	// Pass each task variable by name only ("-e NAME"); docker reads the value
+	// from its own environment (cmd.Env below). This keeps values out of argv,
+	// which is logged here and visible in the process list.
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		args = append(args, "-e", name)
+	}
 	args = append(args, imageName)
 	args = append(args, command...)
 
 	log.Printf("Executing docker: %s %s", dockerExecutable, strings.Join(args, " "))
 
 	cmd := exec.CommandContext(ctx, dockerExecutable, args...)
-	cmd.Env = dockerRunEnv()
+	// Task variables come last so they override the worker's own environment.
+	cmd.Env = append(dockerRunEnv(), env...)
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
@@ -247,7 +255,7 @@ type WorkerLoopConfig struct {
 	UseGPU                bool
 	Registry              *taskRegistry
 	FSClient              *firestore.Client
-	ExecuteDockerCommand  func(ctx context.Context, imageName string, command []string, workDir string, extraDockerArgs []string, tel *TaskEventLog) (*ResourceUsage, error)
+	ExecuteDockerCommand  func(ctx context.Context, imageName string, command []string, env []string, workDir string, extraDockerArgs []string, tel *TaskEventLog) (*ResourceUsage, error)
 	LingerTime            time.Duration
 	StartStreamingAtStart bool
 }
@@ -456,7 +464,7 @@ func executeTaskBody(ctx context.Context, cfg *WorkerLoopConfig, t *Task) error 
 		return fmt.Errorf("marking task %s running: %w", t.TaskID, err)
 	}
 	log.Printf("Task %s: Executing (%s) %s", t.TaskID, t.DockerImage, strings.Join(t.Command, " "))
-	ru, dockerExecErr := cfg.ExecuteDockerCommand(taskCtx, t.DockerImage, t.Command, paths.taskWorkDir, extraDockerArgs, tel)
+	ru, dockerExecErr := cfg.ExecuteDockerCommand(taskCtx, t.DockerImage, t.Command, EnvList(t.Env), paths.taskWorkDir, extraDockerArgs, tel)
 	if dockerExecErr != nil {
 		log.Printf("failed to exec: %s", dockerExecErr)
 	}
@@ -625,10 +633,11 @@ func (ws *workerState) mainLoop(ctx context.Context, resources *Resources) error
 // executeCommandDirect runs a command directly without Docker.
 // The image name and extra docker args are ignored.
 // Resource usage is timing-only (no cgroup data available in this mode).
-func executeCommandDirect(ctx context.Context, _ string, command []string, workDir string, _ []string, tel *TaskEventLog) (*ResourceUsage, error) {
+func executeCommandDirect(ctx context.Context, _ string, command []string, env []string, workDir string, _ []string, tel *TaskEventLog) (*ResourceUsage, error) {
 	log.Printf("Executing: %s", strings.Join(command, " "))
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(), env...)
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw

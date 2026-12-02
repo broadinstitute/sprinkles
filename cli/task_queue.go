@@ -93,18 +93,18 @@ type WorkPool struct {
 	ProjectID   string `firestore:"project_id" json:"project_id"`
 	MachineType string `firestore:"machine_type" json:"machine_type"`
 	// BootDiskSizeGb/BootDiskType configure the boot disk of worker VMs.
-	BootDiskSizeGb        int             `firestore:"boot_disk_size_gb" json:"boot_disk_size_gb"`
-	BootDiskType          string          `firestore:"boot_disk_type" json:"boot_disk_type"`
-	RootDir               string          `firestore:"root_dir" json:"root_dir"`
+	BootDiskSizeGb         int             `firestore:"boot_disk_size_gb" json:"boot_disk_size_gb"`
+	BootDiskType           string          `firestore:"boot_disk_type" json:"boot_disk_type"`
+	RootDir                string          `firestore:"root_dir" json:"root_dir"`
 	SprinklesWorkerGCSPath string          `firestore:"sprinkles_worker_gcs_path" json:"sprinkles_worker_gcs_path"`
-	ServiceAccount        string          `firestore:"service_account" json:"service_account"`
-	Resources             []ResourceEntry `firestore:"resources" json:"resources"`
-	EmptyVolumes          []EmptyVolume   `firestore:"empty_volumes" json:"empty_volumes"`
-	GCSMounts             []GCSMount      `firestore:"gcs_mounts" json:"gcs_mounts"`
-	Labels                []Label         `firestore:"labels" json:"labels"`
-	Expiry                time.Time       `firestore:"expiry" json:"expiry"`
-	Region                string          `firestore:"region" json:"region"`
-	Zones                 []string        `firestore:"zones" json:"zones"`
+	ServiceAccount         string          `firestore:"service_account" json:"service_account"`
+	Resources              []ResourceEntry `firestore:"resources" json:"resources"`
+	EmptyVolumes           []EmptyVolume   `firestore:"empty_volumes" json:"empty_volumes"`
+	GCSMounts              []GCSMount      `firestore:"gcs_mounts" json:"gcs_mounts"`
+	Labels                 []Label         `firestore:"labels" json:"labels"`
+	Expiry                 time.Time       `firestore:"expiry" json:"expiry"`
+	Region                 string          `firestore:"region" json:"region"`
+	Zones                  []string        `firestore:"zones" json:"zones"`
 	// Accelerators lists GPU accelerator types (and counts) to attach to
 	// each worker VM.
 	Accelerators []Accelerator `firestore:"accelerators" json:"accelerators"`
@@ -157,6 +157,21 @@ type Job struct {
 	// state. Mirrors Task.ResultPath's convention. Empty means no summary is
 	// written.
 	ResultPath string `firestore:"result_path" json:"result_path,omitempty"`
+}
+
+// EnvVar is an environment variable set for a task's command.
+type EnvVar struct {
+	Name  string `firestore:"name"  json:"name"`
+	Value string `firestore:"value" json:"value"`
+}
+
+// EnvList renders env as NAME=VALUE strings, in order.
+func EnvList(env []EnvVar) []string {
+	out := make([]string, len(env))
+	for i, e := range env {
+		out[i] = e.Name + "=" + e.Value
+	}
+	return out
 }
 
 type FileToLocalize struct {
@@ -237,16 +252,18 @@ type Task struct {
 	// because Firestore caps a document at 1 MiB.
 	FilesToLocalizeManifest string           `firestore:"files_to_localize_manifest" json:"files_to_localize_manifest,omitempty"`
 	FilesToLocalize         []FileToLocalize `firestore:"files_to_localize" json:"files_to_localize,omitempty"`
-	Labels                  []Label          `firestore:"labels" json:"labels"`
-	OwningWorkerID          string           `firestore:"owning_worker_id" json:"owning_worker_id"`
-	FailureReason           string           `firestore:"failure_reason" json:"failure_reason,omitempty"`
-	ExitCode                int              `firestore:"exit_code" json:"exit_code"`
-	ResourceUsage           *ResourceUsage   `firestore:"resource_usage" json:"resource_usage,omitempty"`
+	// Env is set in the task's container (or process, when the worker runs with --no-docker).
+	Env            []EnvVar       `firestore:"env" json:"env,omitempty"`
+	Labels         []Label        `firestore:"labels" json:"labels"`
+	OwningWorkerID string         `firestore:"owning_worker_id" json:"owning_worker_id"`
+	FailureReason  string         `firestore:"failure_reason" json:"failure_reason,omitempty"`
+	ExitCode       int            `firestore:"exit_code" json:"exit_code"`
+	ResourceUsage  *ResourceUsage `firestore:"resource_usage" json:"resource_usage,omitempty"`
 	// FoundPriorResult is true only when the worker adopted an existing
 	// task_summary.json (exit_code == 0) at ResultPath instead of running the task.
-	FoundPriorResult bool `firestore:"found_prior_result" json:"found_prior_result,omitempty"`
-	LastUpdated             time.Time        `firestore:"last_updated" json:"last_updated"`
-	Expiry                  time.Time        `firestore:"expiry" json:"expiry"`
+	FoundPriorResult bool      `firestore:"found_prior_result" json:"found_prior_result,omitempty"`
+	LastUpdated      time.Time `firestore:"last_updated" json:"last_updated"`
+	Expiry           time.Time `firestore:"expiry" json:"expiry"`
 }
 
 // Names of the summary files written under a job's / task's ResultPath.

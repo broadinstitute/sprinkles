@@ -116,3 +116,45 @@ func TestJobSummaryPoll_LeavesDeletedJobsAlone(t *testing.T) {
 	assert.Equal(t, JobStatusDeleted, store.byID["deleted"].State)
 	assert.Zero(t, store.saves)
 }
+
+// A job whose submission has written only some of its tasks must not look
+// finished once the written ones are done: the missing ones count as pending.
+func TestJobSummaryPoll_UnwrittenTasksKeepJobPending(t *testing.T) {
+	w := newWorld()
+	store := &recordingJobSummaries{byID: map[string]*JobSummary{
+		"job-1": {JobID: "job-1", WorkpoolID: "pool-1", State: JobStatusPending, TaskCount: 5},
+	}}
+	w.A.SetJobSummaryStore(store)
+	w.Tasks.Add(&Task{TaskID: "t1", JobID: "job-1", WorkpoolID: "pool-1", Status: "success"})
+	w.Tasks.Add(&Task{TaskID: "t2", JobID: "job-1", WorkpoolID: "pool-1", Status: "success"})
+
+	require.NoError(t, w.A.runJobSummaryPoll(context.Background()))
+
+	s := store.byID["job-1"]
+	assert.Equal(t, JobStatusPending, s.State)
+	assert.ElementsMatch(t, []StateCount{{State: "success", Count: 2}, {State: "pending", Count: 3}}, s.Tasks)
+}
+
+// Once a partly written job is killed its missing tasks will never run, so
+// they count as killed and the job can finish.
+func TestJobSummaryPoll_UnwrittenTasksOfKilledJobCountAsKilled(t *testing.T) {
+	w := newWorld()
+	store := &recordingJobSummaries{byID: map[string]*JobSummary{
+		"job-1": {JobID: "job-1", WorkpoolID: "pool-1", State: JobStatusPending, TaskCount: 5},
+	}}
+	w.A.SetJobSummaryStore(store)
+	w.Tasks.Add(&Task{TaskID: "t1", JobID: "job-1", WorkpoolID: "pool-1", Status: "success"})
+	w.Tasks.Add(&Task{TaskID: "t2", JobID: "job-1", WorkpoolID: "pool-1", Status: "killed"})
+
+	require.NoError(t, w.A.runJobSummaryPoll(context.Background()))
+
+	s := store.byID["job-1"]
+	assert.Equal(t, JobStatusKilled, s.State)
+	assert.ElementsMatch(t, []StateCount{{State: "success", Count: 1}, {State: "killed", Count: 4}}, s.Tasks)
+}
+
+// Summaries written before task_count existed have TaskCount 0 and are
+// computed from the tasks alone.
+func TestWithUnwrittenTasks_ZeroTaskCountIsIgnored(t *testing.T) {
+	assert.Equal(t, map[string]int{"success": 2}, withUnwrittenTasks(map[string]int{"success": 2}, 0))
+}

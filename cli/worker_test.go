@@ -142,8 +142,9 @@ type recordingDockerCommand struct {
 	blockC chan struct{} // if non-nil, blocks until closed
 }
 
-func (r *recordingDockerCommand) run(_ context.Context, imageName string, command []string, workDir string, extraDockerArgs []string, tel *TaskEventLog) (*ResourceUsage, error) {
-	parts := append([]string{imageName}, extraDockerArgs...)
+func (r *recordingDockerCommand) run(_ context.Context, imageName string, command []string, env []string, workDir string, extraDockerArgs []string, tel *TaskEventLog) (*ResourceUsage, error) {
+	parts := append([]string{imageName}, env...)
+	parts = append(parts, extraDockerArgs...)
 	parts = append(parts, command...)
 	if err := tel.WriteOutput(strings.Join(parts, " ")); err != nil {
 		return nil, fmt.Errorf("recordingDockerCommand: writing log: %w", err)
@@ -353,7 +354,7 @@ func TestWorkerMainLoop_FilesToLocalizeManifest(t *testing.T) {
 	}
 	var gotFile1, gotFile2 fileRead
 
-	verifyingDocker := func(_ context.Context, _ string, _ []string, workDir string, _ []string, tel *TaskEventLog) (*ResourceUsage, error) {
+	verifyingDocker := func(_ context.Context, _ string, _ []string, _ []string, workDir string, _ []string, tel *TaskEventLog) (*ResourceUsage, error) {
 		data1, err := os.ReadFile(filepath.Join(workDir, "file1.txt"))
 		gotFile1 = fileRead{string(data1), err}
 

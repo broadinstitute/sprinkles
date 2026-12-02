@@ -425,6 +425,27 @@ components:
           description: Command and arguments to run inside the container.
           items:
             type: string
+        env:
+          type: array
+          description: |-
+            Environment variables set in this task's container. Persisted as
+            `Task.Env` (firestore field `env`). Names must match
+            `^[A-Za-z_][A-Za-z0-9_]*$` and be unique within the task; values must
+            not contain a NUL byte. A task variable overrides one of the same name
+            from the image or the worker.
+          items:
+            $ref: "#/components/schemas/EnvVar"
+
+    EnvVar:
+      type: object
+      required:
+        - name
+        - value
+      properties:
+        name:
+          type: string
+        value:
+          type: string
 
     ResourceEntry:
       type: object

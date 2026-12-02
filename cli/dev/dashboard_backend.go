@@ -924,6 +924,9 @@ type submitTaskRequest struct {
 	Image                   string   `json:"image"`
 	Command                 []string `json:"command"`
 	Destination             string   `json:"destination"`
+	// Env is set in this task's container. Names must be unique and match
+	// [A-Za-z_][A-Za-z0-9_]*.
+	Env []sprinkles.EnvVar `json:"env,omitempty"`
 }
 
 // submitJobRequest mirrors openapi's SubmitJobBody schema.
@@ -1050,6 +1053,26 @@ var projectIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 // "" if they are all valid or else a message for a 400. Files to localize and
 // manifests are read, so may pin a generation; result paths are written, so
 // may not. Catching these here fails the submission instead of each task.
+var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// validateTaskEnv checks a task's env list, returning a 400 message or "".
+func validateTaskEnv(env []sprinkles.EnvVar) string {
+	seen := make(map[string]bool, len(env))
+	for _, e := range env {
+		if !envNameRe.MatchString(e.Name) {
+			return fmt.Sprintf("env name %q must match [A-Za-z_][A-Za-z0-9_]*", e.Name)
+		}
+		if seen[e.Name] {
+			return fmt.Sprintf("env name %q is set more than once", e.Name)
+		}
+		seen[e.Name] = true
+		if strings.ContainsRune(e.Value, 0) {
+			return fmt.Sprintf("env %q value contains a NUL byte", e.Name)
+		}
+	}
+	return ""
+}
+
 func validateSubmitGCSURLs(req *submitJobRequest) string {
 	checkRead := func(field, u string) string {
 		if _, _, _, err := gcsurl.ParseObject(u); err != nil {
@@ -1143,6 +1166,10 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "BAD_REQUEST", fmt.Sprintf("task %d: 'filesToLocalizeManifest' cannot be set on both the job and a task", i))
 			return
 		}
+		if msg := validateTaskEnv(t.Env); msg != "" {
+			writeError(w, http.StatusBadRequest, "BAD_REQUEST", fmt.Sprintf("task %d: %s", i, msg))
+			return
+		}
 	}
 
 	if user := userFromContext(ctx); user != "" {
@@ -1183,8 +1210,13 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to look up existing job")
 		return
 	}
+	// Once writing starts, a client that disconnects or times out must not
+	// cancel it half way. (A partly written job is recovered by resubmitting
+	// it, but it's better not to need to.)
+	writeCtx := context.WithoutCancel(ctx)
+
 	if existing != nil {
-		mismatch, err := s.checkRetryCompatible(ctx, existing, req.Tasks)
+		missing, mismatch, err := s.checkRetryCompatible(ctx, existing, req.Tasks)
 		if err != nil {
 			log.Printf("dashboard: SubmitJob checking existing job %s: %v", existing.JobID, err)
 			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to check existing job")
@@ -1193,6 +1225,23 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		if mismatch != "" {
 			writeError(w, http.StatusConflict, "CONFLICT", fmt.Sprintf("job %s with result path %s already exists and %s", existing.JobID, jobResultPath, mismatch))
 			return
+		}
+		// An earlier submission of this job failed before writing all its
+		// tasks: write the rest now, then retry as usual.
+		if len(missing) > 0 {
+			log.Printf("dashboard: SubmitJob job %s is missing %d of %d tasks; writing them", existing.JobID, len(missing), existing.TaskCount)
+			if err := s.writeTasks(writeCtx, existing, &req, missing, time.Now()); err != nil {
+				log.Printf("dashboard: SubmitJob writing missing tasks of job %s: %v", existing.JobID, err)
+				writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to write missing tasks of existing job")
+				return
+			}
+			// The job may already be terminal (if it was killed while
+			// incomplete); job_created makes the monitor recompute it.
+			ep := sprinkles.NewEventPublisher(s.ps.Publisher("sprinkles-events"), s.fs)
+			if err := ep.PublishJobCreated(ctx, sprinkles.JobCreatedEvent{JobID: existing.JobID, WorkpoolID: existing.WorkpoolID}); err != nil {
+				log.Printf("dashboard: SubmitJob publishing job_created event %s: %v", existing.JobID, err)
+			}
+			ep.Stop()
 		}
 		resp, err := s.retryJob(ctx, existing)
 		if err != nil {
@@ -1254,59 +1303,12 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		ResultPath: jobResultPath,
 	}
 
-	// Pre-generate task IDs outside the transaction so retries are idempotent.
-	taskIDs := make([]string, len(req.Tasks))
-	for i := range taskIDs {
-		taskIDs[i] = uuid.New().String()
-	}
-
-	err = s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		if err := tx.Set(s.fs.Collection(sprinkles.JobCollection).Doc(jobID), job); err != nil {
-			return err
-		}
-		for i, t := range req.Tasks {
-			taskPrefix := fmt.Sprintf("%s/%d", jobResultPath, i)
-			resultPath := taskPrefix
-			if t.Destination != "" {
-				resultPath = t.Destination
-			}
-			// Per-task files are localized in addition to job-level files.
-			filesToLocalize := append([]sprinkles.FileToLocalize{}, req.FilesToLocalize...)
-			filesToLocalize = append(filesToLocalize, t.FilesToLocalize...)
-			manifest := t.FilesToLocalizeManifest
-			if manifest == "" {
-				manifest = req.FilesToLocalizeManifest
-			}
-			task := sprinkles.Task{
-				JobID:                   jobID,
-				TaskID:                  taskIDs[i],
-				TaskIndex:               i,
-				WorkpoolID:              workpoolID,
-				Status:                  sprinkles.StatusPending,
-				Command:                 t.Command,
-				DockerImage:             t.Image,
-				FilesToLocalize:         filesToLocalize,
-				FilesToLocalizeManifest: manifest,
-				Labels:                  req.Labels,
-				ResultPath:              resultPath,
-				LogPath:                 resultPath + "/stdout.txt",
-				Expiry:                  now.Add(7 * 24 * time.Hour),
-			}
-			if err := tx.Set(s.fs.Collection(sprinkles.TaskCollection).Doc(taskIDs[i]), task); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		log.Printf("dashboard: SubmitJob writing job %s: %v", jobID, err)
-		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to write job and tasks")
-		return
-	}
-
-	// Create the initial JobSummary so the monitor's job-summary poll can track it.
-	summaryStore := monitor.NewFirestoreJobSummaryStore(s.fs)
-	if err := summaryStore.Create(ctx, &monitor.JobSummary{
+	// The job and its initial JobSummary are written together, before any
+	// task: a worker that claims a task looks up its job, and the summary's
+	// task_count keeps the monitor from treating the job as finished while its
+	// tasks are still being written. Tasks can't go in the same transaction
+	// because a large job exceeds Firestore's commit size limit.
+	summary := &monitor.JobSummary{
 		JobID:       jobID,
 		WorkpoolID:  workpoolID,
 		Name:        req.Name,
@@ -1316,9 +1318,27 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		State:       monitor.JobStatusPending,
 		Tasks:       []monitor.StateCount{{State: "pending", Count: len(req.Tasks)}},
 		Labels:      toMonitorLabels(req.Labels),
-	}); err != nil {
-		log.Printf("dashboard: SubmitJob creating job summary %s: %v", jobID, err)
-		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to create job summary")
+		TaskCount:   len(req.Tasks),
+	}
+	err = s.fs.RunTransaction(writeCtx, func(ctx context.Context, tx *firestore.Transaction) error {
+		if err := tx.Set(s.fs.Collection(sprinkles.JobCollection).Doc(jobID), job); err != nil {
+			return err
+		}
+		return tx.Set(s.fs.Collection(monitor.CollectionJobSummary).Doc(jobID), summary)
+	})
+	if err != nil {
+		log.Printf("dashboard: SubmitJob writing job %s: %v", jobID, err)
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to write job")
+		return
+	}
+
+	allTasks := make([]int, len(req.Tasks))
+	for i := range allTasks {
+		allTasks[i] = i
+	}
+	if err := s.writeTasks(writeCtx, &job, &req, allTasks, now); err != nil {
+		log.Printf("dashboard: SubmitJob writing tasks of job %s: %v", jobID, err)
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", fmt.Sprintf("job %s was created but writing its tasks failed; submit it again to finish writing them", jobID))
 		return
 	}
 
@@ -1415,16 +1435,18 @@ func (s *dashboardServer) findLiveJobByResultPath(ctx context.Context, resultPat
 	}
 }
 
-// checkRetryCompatible compares a resubmission against an existing job. It
-// returns "" if the number of tasks and each task's command match, else a
-// description of the mismatch (suitable for a 409).
-func (s *dashboardServer) checkRetryCompatible(ctx context.Context, job *sprinkles.Job, reqTasks []submitTaskRequest) (string, error) {
+// checkRetryCompatible compares a resubmission against an existing job. The
+// job's task count and each existing task's command must match the
+// submission; otherwise mismatch describes the difference (suitable for a
+// 409). missing lists the indices of tasks the job should have but doesn't,
+// because the submission that created it failed before writing them all.
+func (s *dashboardServer) checkRetryCompatible(ctx context.Context, job *sprinkles.Job, reqTasks []submitTaskRequest) (missing []int, mismatch string, err error) {
+	if job.TaskCount != len(reqTasks) {
+		return nil, fmt.Sprintf("has %d tasks but the submission has %d", job.TaskCount, len(reqTasks)), nil
+	}
 	existing, err := sprinkles.NewFirestoreTaskQueue(s.fs, nil).ListTasksForJob(ctx, job.JobID)
 	if err != nil {
-		return "", err
-	}
-	if len(existing) != len(reqTasks) {
-		return fmt.Sprintf("has %d tasks but the submission has %d", len(existing), len(reqTasks)), nil
+		return nil, "", err
 	}
 	byIndex := make(map[int]*sprinkles.Task, len(existing))
 	for _, t := range existing {
@@ -1433,13 +1455,79 @@ func (s *dashboardServer) checkRetryCompatible(ctx context.Context, job *sprinkl
 	for i, rt := range reqTasks {
 		et, ok := byIndex[i]
 		if !ok {
-			return fmt.Sprintf("has no task with index %d", i), nil
+			missing = append(missing, i)
+			continue
 		}
 		if !slices.Equal(et.Command, rt.Command) {
-			return fmt.Sprintf("task %d has a different command", i), nil
+			return nil, fmt.Sprintf("task %d has a different command", i), nil
 		}
 	}
-	return "", nil
+	return missing, "", nil
+}
+
+// taskIDNamespace seeds taskIDFor. Changing it would change the IDs of the
+// tasks a resubmission writes into a partly written job.
+var taskIDNamespace = uuid.MustParse("6f1d4d0e-3c55-4c1b-9a8e-0d6c2f7f9b21")
+
+// taskIDFor returns the ID of task index of job jobID. It is deterministic so
+// that writing a task again (a BulkWriter retry, or a resubmission finishing a
+// partly written job) can't create a second copy of it.
+func taskIDFor(jobID string, index int) string {
+	return uuid.NewSHA1(taskIDNamespace, fmt.Appendf(nil, "%s/%d", jobID, index)).String()
+}
+
+// writeTasks creates the tasks of job with the given indices into req.Tasks.
+// It uses a BulkWriter rather than one transaction, so a job's size isn't
+// limited by Firestore's commit size limit; as a result a failure can leave
+// some tasks written and others not. Tasks are created, never overwritten: one
+// that already exists is left alone (it may already have been claimed), so
+// calling this again for the same indices is safe.
+func (s *dashboardServer) writeTasks(ctx context.Context, job *sprinkles.Job, req *submitJobRequest, indices []int, now time.Time) error {
+	bw := s.fs.BulkWriter(ctx)
+	writes := make([]*firestore.BulkWriterJob, 0, len(indices))
+	for _, i := range indices {
+		t := req.Tasks[i]
+		resultPath := fmt.Sprintf("%s/%d", job.ResultPath, i)
+		if t.Destination != "" {
+			resultPath = t.Destination
+		}
+		// Per-task files are localized in addition to job-level files.
+		filesToLocalize := append([]sprinkles.FileToLocalize{}, req.FilesToLocalize...)
+		filesToLocalize = append(filesToLocalize, t.FilesToLocalize...)
+		manifest := t.FilesToLocalizeManifest
+		if manifest == "" {
+			manifest = req.FilesToLocalizeManifest
+		}
+		task := sprinkles.Task{
+			JobID:                   job.JobID,
+			TaskID:                  taskIDFor(job.JobID, i),
+			TaskIndex:               i,
+			WorkpoolID:              job.WorkpoolID,
+			Status:                  sprinkles.StatusPending,
+			Command:                 t.Command,
+			DockerImage:             t.Image,
+			FilesToLocalize:         filesToLocalize,
+			FilesToLocalizeManifest: manifest,
+			Env:                     t.Env,
+			Labels:                  job.Labels,
+			ResultPath:              resultPath,
+			LogPath:                 resultPath + "/stdout.txt",
+			Expiry:                  now.Add(7 * 24 * time.Hour),
+		}
+		j, err := bw.Create(s.fs.Collection(sprinkles.TaskCollection).Doc(task.TaskID), task)
+		if err != nil {
+			bw.End()
+			return fmt.Errorf("queueing task %d: %w", i, err)
+		}
+		writes = append(writes, j)
+	}
+	bw.End()
+	for n, j := range writes {
+		if _, err := j.Results(); err != nil && grpcstatus.Code(err) != codes.AlreadyExists {
+			return fmt.Errorf("writing task %d: %w", indices[n], err)
+		}
+	}
+	return nil
 }
 
 // retryJob puts a job's error/failed/killed tasks back to pending so they run

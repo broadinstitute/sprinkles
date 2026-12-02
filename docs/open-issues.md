@@ -1,3 +1,23 @@
+
+Bug: I see a larger than expected number of "pending" workers on dashboard. I think the calculation for the work pool summary may be counting pending as something like requested_workers - running_workers, when it should be more like requested_workers - running_workers - terminated_workers.
+
+
+Gap: submit API update to pass in environment variables for tasks. Requires changes to worker and submit api
+
+Scenerio 1: I'm submitting a job with 100 tasks. I want a max of one worker so that I can 
+confirm that things are working and then I want to set the max to 100.
+
+Scenario 2: I submit a job with 100 tasks and I want all to run in parallel. I want preemptable nodes to be used. But if tasks get preempted twice, I want to start provisioning non-preemptable nodes.
+
+Scenario 3: If I submit 20 jobs, each with one task, I want to be able to run them all in parallel.
+
+
+
+
+The behavior we'd like is something like:
+- There's a max number of workers (could be max for project? per pool?)
+- if I submit 10 jobs to the same pool, where each job specified it wants a max of 1 
+
 GCS generation pinning. GCSFileSource records a generationID, but sprinkles downloads source without a generation. If the object is overwritten between get_source and task start, the task sees different content than the cache key says. dsub has the same gap. Would sprinkles accept gs://b/o#<generation>, or a generation field on FileToLocalize?
 
 Everything in the work dir gets uploaded, including scratch and intermediate files. That's fine for correctness, but it could be slow and costly for jobs that write large temp files. Is an upload allow-list (e.g. outputs: [paths] per task) something sprinkles would add? We know exactly which files we want.

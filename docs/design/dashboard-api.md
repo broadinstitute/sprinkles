@@ -370,7 +370,8 @@ Submit a new job. Creates the `WorkPool` (if it doesn't already exist), the `Job
       "filesToLocalizeManifest": "string (optional gs:// path; see below)",
       "image": "string (required)",
       "command": ["string", "... (required, non-empty)"],
-      "destination": "string (optional; overrides this task's result_path)"
+      "destination": "string (optional; overrides this task's result_path)",
+      "env": [{ "name": "string", "value": "string" }]
     }
   ],
   "workpool": {
@@ -421,6 +422,8 @@ Both the workpool's `resources` and the job's `resources` get a `{"name": "slots
 - `sprinkles submit` stages local `source` paths found in `filesToLocalize`, but doesn't look inside a manifest. Every `source` in a manifest must already be a `gs://` URL.
 - A retry compares only task count and commands, so a resubmission with a different manifest still retries the existing job, and its tasks keep the old manifest path.
 
+**Task environment: `env`.** Each task may list environment variables as `{"name", "value"}` pairs, stored on the task document as `env`. Names must match `^[A-Za-z_][A-Za-z0-9_]*$` and be unique within a task, and a value can't contain a NUL byte (`400` otherwise). The worker passes them to `docker run` as `-e NAME` with the value supplied through docker's own environment, so values don't appear in the worker's logged command line. A task variable overrides one of the same name set by the image. With `--no-docker` they are added to the command's environment, overriding the worker's. Values are stored in Firestore in plain text and are readable by anyone who can read the task, so don't put secrets in them. As with manifests, a retry doesn't compare `env`: the retried tasks keep their original values.
+
 `accelerators` lists GPU accelerator types to attach to each worker VM, e.g. `[{"type": "nvidia-tesla-t4", "count": 1}]`. Machine types in the A2/A3/A4/G2/G4 families have GPUs pre-attached and need no explicit `accelerators` entry; N1 machine types need one. Omitting `accelerators` (or passing an empty list) requests no GPU. Whichever way GPU use is determined, the workpool's boot disk image is always Batch's `batch-debian` image (not `batch-cos`) and `install_gpu_drivers` is set on the Batch job whenever a GPU is in use — see `machineTypeHasGPU`/`CreateJob` in `cli/monitor/batch_api.go`.
 
 `provisionMode` selects the worker VMs' provisioning strategy:
@@ -439,8 +442,9 @@ An optional top-level `"resultPath"` (a `gs://` prefix, trailing `/` stripped) s
 
 **Retry of an existing job.** A job's identity is its `result_path`. If a live (unexpired) job already has the same `result_path`, this request is a **retry** of that job rather than a new submission:
 
-- The existing job must have the same number of tasks, and each task's `command` must equal the existing task at the same index; otherwise the request fails with `409 CONFLICT`. Nothing else in the request is compared or applied (workpool, resources, labels, image and files are ignored on a retry).
-- No `WorkPools`, `Jobs`, `Tasks` or `JobSummary` document is created. Instead the existing job is retried exactly as by [`POST /api/v1/job/{job_id}/retry`](#post-apiv1jobjob_idretry), and its ID is returned.
+- The existing job must have the same number of tasks (its `task_count`), and each task's `command` must equal the existing task at the same index; otherwise the request fails with `409 CONFLICT`. Nothing else in the request is compared or applied (workpool, resources, labels, image and files are ignored on a retry), except as below.
+- If the existing job is missing some of its tasks (because the submission that created it failed part way through writing them), the missing ones are written from this request, the same way a new submission writes them, and `job_created` is published.
+- No `WorkPools`, `Jobs` or `JobSummary` document is created. Instead the existing job is retried exactly as by [`POST /api/v1/job/{job_id}/retry`](#post-apiv1jobjob_idretry), and its ID is returned.
 - If several live jobs share a `result_path` (concurrent submissions race and are not serialized), the most recently created one is used.
 
 If no live job matches, a new job is created. Its tasks may still be skipped by workers: before running, a worker looks for `{task result_path}/task_summary.json` and, if it exists with `exit_code` 0, marks the task `success` with `found_prior_result=true` without running it (see `datamodel.md`).
@@ -456,9 +460,9 @@ If no live job matches, a new job is created. Its tasks may still be skipped by 
 }
 ```
 
-**Errors**: `400 BAD_REQUEST` for any validation failure (missing `name`/`machineType`/`image`/`command`, malformed `projectID`, empty `tasks`, `provisionMode` not one of `spot`/`normal`/`flex`, a malformed `gs://` URL in `filesToLocalize[].source`, `filesToLocalizeManifest`, `resultPath` or `destination` (see [`gs://` URLs](datamodel.md#gs-urls)), a manifest set on both the job and a task, unknown JSON fields, invalid resolved workpool ID). `409 CONFLICT` if the submission matches an existing job's `result_path` but not its task count or commands. `500 INTERNAL_ERROR` for a Firestore write failure at any of the four writes described above. A failure to publish the `job_created` event is logged but does **not** fail the request — the monitor's periodic poll picks up the job regardless.
+**Errors**: `400 BAD_REQUEST` for any validation failure (missing `name`/`machineType`/`image`/`command`, malformed `projectID`, empty `tasks`, `provisionMode` not one of `spot`/`normal`/`flex`, a malformed `gs://` URL in `filesToLocalize[].source`, `filesToLocalizeManifest`, `resultPath` or `destination` (see [`gs://` URLs](datamodel.md#gs-urls)), a manifest set on both the job and a task, unknown JSON fields, invalid resolved workpool ID). `409 CONFLICT` if the submission matches an existing job's `result_path` but not its task count or commands. `500 INTERNAL_ERROR` for a Firestore write failure at any of the writes described below. If the job was created but writing its tasks failed, the message says so; submitting the same request again writes the missing tasks (see above). A failure to publish the `job_created` event is logged but does **not** fail the request — the monitor's periodic poll picks up the job regardless.
 
-**Firestore**: `Jobs` query `result_path == {result_path}` (plus a `JobSummary` lookup per live candidate to skip deleted jobs) to detect a retry; then `Set` on `WorkPools/{workpool_id}`; then, in one transaction, `Set` on `Jobs/{job_id}` and one `Set` per task on `Tasks/{task_id}`; then `Create` on `JobSummary/{job_id}`.
+**Firestore**: `Jobs` query `result_path == {result_path}` (plus a `JobSummary` lookup per live candidate to skip deleted jobs) to detect a retry; then `Set` on `WorkPools/{workpool_id}`; then, in one transaction, `Set` on `Jobs/{job_id}` and `JobSummary/{job_id}` (with `task_count`); then one `Create` per task on `Tasks/{task_id}` through a `BulkWriter` (not a transaction: a large job exceeds Firestore's commit size limit), where a task that already exists is left alone. Task IDs are deterministic (see `Tasks` in `datamodel.md`). These writes are not cancelled if the client disconnects. While tasks are being written the monitor counts the missing ones as pending (see `JobSummary` in `datamodel.md`).
 
 **Pub/Sub**: publishes `job_created` to `sprinkles-events`.
 
