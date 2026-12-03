@@ -8,6 +8,7 @@ import (
 	"net"
 	"os/exec"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -57,10 +58,17 @@ func startFirestoreEmulator(t *testing.T) {
 		"--host-port="+addr, "--database-mode=firestore-native")
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
+	// gcloud launches the emulator as a child (a JVM). Run the whole thing in
+	// its own process group and kill the group on cleanup; killing only the
+	// gcloud process would leave the JVM running after the test.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting Firestore emulator: %v", err)
 	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	t.Cleanup(func() {
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck
+		cmd.Wait()                                      //nolint:errcheck
+	})
 	if err := waitForPort(addr, 30*time.Second); err != nil {
 		t.Fatalf("Firestore emulator did not start: %v", err)
 	}

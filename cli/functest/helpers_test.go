@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -86,6 +87,10 @@ func runEmulator(t *testing.T, name string, cmd *exec.Cmd, addr string, timeout 
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	cmd.Stderr = &output
+	// gcloud launches the emulator as a child (a JVM). Run the whole thing in
+	// its own process group and kill the group on cleanup; killing only the
+	// gcloud process would leave the JVM running after the test.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting %s (%s): %v", name, cmd.Path, err)
 	}
@@ -93,9 +98,8 @@ func runEmulator(t *testing.T, name string, cmd *exec.Cmd, addr string, timeout 
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
 	t.Cleanup(func() {
-		if cmd.ProcessState == nil {
-			cmd.Process.Kill() //nolint:errcheck
-		}
+		// Always, even if the wrapper has already exited: its child may not have.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck
 		<-waitDone
 	})
 
