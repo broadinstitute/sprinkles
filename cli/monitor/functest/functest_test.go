@@ -274,6 +274,91 @@ func TestAdapterRoundTrips(t *testing.T) {
 		}
 	})
 
+	t.Run("TaskStore_KillIfActive", func(t *testing.T) {
+		tasks := monitor.NewFirestoreTaskStore(fs, nil)
+		poolID := "pool-" + randomID()
+		live := &fsWorkerDoc{WorkerID: "worker-" + randomID(), WorkpoolID: poolID, Status: "started"}
+		dead := &fsWorkerDoc{WorkerID: "worker-" + randomID(), WorkpoolID: poolID, Status: "zombie"}
+		writeWorker(t, ctx, fs, live)
+		writeWorker(t, ctx, fs, dead)
+
+		newTask := func(status, owner string) string {
+			doc := &fsTaskDoc{TaskID: "task-" + randomID(), JobID: "job-1", WorkpoolID: poolID, Status: status, OwningWorkerID: owner}
+			writeTask(t, ctx, fs, doc)
+			return doc.TaskID
+		}
+		ownedByLive := newTask("running", live.WorkerID)
+		ownedByDead := newTask("writing", dead.WorkerID)
+		ownedByMissing := newTask("claimed", "worker-never-registered")
+		unowned := newTask("running", "")
+		pending := newTask("pending", "")
+
+		active, err := tasks.ListActiveByWorkpool(ctx, poolID)
+		if err != nil {
+			t.Fatalf("ListActiveByWorkpool: %v", err)
+		}
+		if len(active) != 4 {
+			t.Errorf("ListActiveByWorkpool: want 4, got %d", len(active))
+		}
+
+		for _, tc := range []struct {
+			name, id, wantStatus string
+			wantKilled           bool
+		}{
+			{"owner live", ownedByLive, "killed", true},
+			{"owner zombie", ownedByDead, "killed", true},
+			{"owner missing", ownedByMissing, "killed", true},
+			{"no owner", unowned, "killed", true},
+			{"not active", pending, "pending", false},
+		} {
+			killed, err := tasks.KillIfActive(ctx, tc.id, "test reason")
+			if err != nil {
+				t.Fatalf("%s: KillIfActive: %v", tc.name, err)
+			}
+			if killed != tc.wantKilled {
+				t.Errorf("%s: killed: want %v, got %v", tc.name, tc.wantKilled, killed)
+			}
+			snap, err := fs.Collection(monitor.CollectionTasks).Doc(tc.id).Get(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var after struct {
+				Status         string `firestore:"status"`
+				OwningWorkerID string `firestore:"owning_worker_id"`
+				FailureReason  string `firestore:"failure_reason"`
+			}
+			snap.DataTo(&after)
+			if after.Status != tc.wantStatus {
+				t.Errorf("%s: status: want %s, got %s", tc.name, tc.wantStatus, after.Status)
+			}
+			if tc.wantKilled && (after.OwningWorkerID != "" || after.FailureReason != "test reason") {
+				t.Errorf("%s: want owner cleared and failure_reason set, got owner=%q reason=%q", tc.name, after.OwningWorkerID, after.FailureReason)
+			}
+		}
+	})
+
+	t.Run("WorkPoolSummaryStore_Get", func(t *testing.T) {
+		summaries := monitor.NewFirestoreWorkPoolSummaryStore(fs)
+		poolID := "pool-" + randomID()
+		got, err := summaries.Get(ctx, poolID)
+		if err != nil || got != nil {
+			t.Fatalf("Get(missing): want (nil, nil), got (%v, %v)", got, err)
+		}
+		if err := summaries.Save(ctx, &monitor.WorkPoolSummary{
+			WorkpoolID:         poolID,
+			PreemptibleWorkers: []monitor.StateCount{{State: "started", Count: 2}},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		got, err = summaries.Get(ctx, poolID)
+		if err != nil || got == nil {
+			t.Fatalf("Get: want summary, got (%v, %v)", got, err)
+		}
+		if len(got.PreemptibleWorkers) != 1 || got.PreemptibleWorkers[0].Count != 2 {
+			t.Errorf("PreemptibleWorkers: got %+v", got.PreemptibleWorkers)
+		}
+	})
+
 	t.Run("TaskStore", func(t *testing.T) {
 		tasks := monitor.NewFirestoreTaskStore(fs, nil)
 		workerID := "worker-" + randomID()

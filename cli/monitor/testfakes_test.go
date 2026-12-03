@@ -647,6 +647,36 @@ func (s *FakeTaskStore) ResetToPending(ctx context.Context, taskID, jobID, worke
 	return true, nil
 }
 
+func (s *FakeTaskStore) ListActiveByWorkpool(ctx context.Context, workpoolID string) ([]*Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var result []*Task
+	for _, t := range s.tasks {
+		if t.WorkpoolID == workpoolID && isActiveTaskStatus(t.Status) {
+			cp := *t
+			result = append(result, &cp)
+		}
+	}
+	return result, nil
+}
+
+func (s *FakeTaskStore) KillIfActive(ctx context.Context, taskID, reason string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	t := s.tasks[taskID]
+	if t == nil {
+		return false, fmt.Errorf("task %s not found", taskID)
+	}
+	if !isActiveTaskStatus(t.Status) {
+		return false, nil
+	}
+	t.Status = "killed"
+	t.OwningWorkerID = ""
+	return true, nil
+}
+
 func (s *FakeTaskStore) CountByWorkpool(ctx context.Context, workpoolID string) (map[string]int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -700,6 +730,15 @@ type FakeWorkPoolSummaryStore struct {
 
 func newFakeWorkPoolSummaryStore() *FakeWorkPoolSummaryStore {
 	return &FakeWorkPoolSummaryStore{}
+}
+
+func (f *FakeWorkPoolSummaryStore) Get(_ context.Context, workpoolID string) (*WorkPoolSummary, error) {
+	for _, s := range f.Summaries {
+		if s.WorkpoolID == workpoolID {
+			return s, nil
+		}
+	}
+	return nil, nil
 }
 
 func (f *FakeWorkPoolSummaryStore) Save(_ context.Context, s *WorkPoolSummary) error {

@@ -343,6 +343,15 @@ type TaskStore interface {
 	// the task is left alone and false is returned; resetting it anyway could
 	// resurrect a completed task.
 	ResetToPending(ctx context.Context, taskID, jobID, workerID string, oldStatus TaskStatus) (bool, error)
+	// ListActiveByWorkpool returns the workpool's tasks in an active status
+	// (claimed, running or writing).
+	ListActiveByWorkpool(ctx context.Context, workpoolID string) ([]*Task, error)
+	// KillIfActive marks the task killed (clearing its owner and recording
+	// reason as its failure_reason) and publishes a task_state_update event —
+	// but only if, in the same transaction, the task is still active. A task
+	// that finished or was reset since it was listed is left alone. Returns
+	// whether the task was killed.
+	KillIfActive(ctx context.Context, taskID, reason string) (bool, error)
 	// CountByJob returns a map from task status string to count for the given job.
 	CountByJob(ctx context.Context, jobID string) (map[string]int, error)
 	// CountByWorkpool returns a map from task status string to count for the given workpool.
@@ -408,6 +417,9 @@ type WorkPoolSummaryHistory struct {
 
 // WorkPoolSummaryStore reads and writes WorkPoolSummary and WorkPoolSummaryHistory documents.
 type WorkPoolSummaryStore interface {
+	// Get returns the current WorkPoolSummary for a workpool, or nil if there
+	// is none yet.
+	Get(ctx context.Context, workpoolID string) (*WorkPoolSummary, error)
 	Save(ctx context.Context, summary *WorkPoolSummary) error
 	SaveHistory(ctx context.Context, history *WorkPoolSummaryHistory) error
 	// ListIdle returns all WorkPoolSummary documents whose state is idle.

@@ -674,6 +674,85 @@ func (s *FirestoreTaskStore) ResetToPending(ctx context.Context, taskID, jobID, 
 	return true, nil
 }
 
+func (s *FirestoreTaskStore) ListActiveByWorkpool(ctx context.Context, workpoolID string) ([]*Task, error) {
+	strStatuses := make([]any, len(activeTasks))
+	for i, st := range activeTasks {
+		strStatuses[i] = string(st)
+	}
+	iter := s.fs.Collection(taskCollection).
+		Where("workpool_id", "==", workpoolID).
+		Where("status", "in", strStatuses).
+		Documents(ctx)
+
+	var tasks []*Task
+	for {
+		snap, err := iter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var f firestoreTask
+		if err := snap.DataTo(&f); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, &Task{
+			TaskID:         f.TaskID,
+			JobID:          f.JobID,
+			WorkpoolID:     f.WorkpoolID,
+			Status:         TaskStatus(f.Status),
+			OwningWorkerID: f.OwningWorkerID,
+		})
+	}
+	return tasks, nil
+}
+
+func (s *FirestoreTaskStore) KillIfActive(ctx context.Context, taskID, reason string) (bool, error) {
+	taskRef := s.fs.Collection(taskCollection).Doc(taskID)
+	var killed bool
+	var oldStatus, jobID string
+	err := s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		killed = false // reset on transaction retry
+		snap, err := tx.Get(taskRef)
+		if err != nil {
+			return err
+		}
+		var t firestoreTask
+		if err := snap.DataTo(&t); err != nil {
+			return err
+		}
+		if !isActiveTaskStatus(TaskStatus(t.Status)) {
+			return nil
+		}
+		killed, oldStatus, jobID = true, t.Status, t.JobID
+		return tx.Update(taskRef, []firestore.Update{
+			{Path: "status", Value: "killed"},
+			{Path: "owning_worker_id", Value: ""},
+			{Path: "failure_reason", Value: reason},
+			{Path: "last_updated", Value: time.Now()},
+		})
+	})
+	if err != nil || !killed {
+		return false, err
+	}
+	if s.publisher != nil {
+		if err := s.publisher.PublishTaskStateUpdate(ctx, taskID, jobID, oldStatus, "killed"); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+func isActiveTaskStatus(s TaskStatus) bool {
+	for _, a := range activeTasks {
+		if s == a {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *FirestoreTaskStore) CountByJob(ctx context.Context, jobID string) (map[string]int, error) {
 	iter := s.fs.Collection(taskCollection).
 		Where("job_id", "==", jobID).
@@ -810,6 +889,21 @@ type FirestoreWorkPoolSummaryStore struct {
 
 func NewFirestoreWorkPoolSummaryStore(fs *firestore.Client) *FirestoreWorkPoolSummaryStore {
 	return &FirestoreWorkPoolSummaryStore{fs: fs}
+}
+
+func (s *FirestoreWorkPoolSummaryStore) Get(ctx context.Context, workpoolID string) (*WorkPoolSummary, error) {
+	snap, err := s.fs.Collection(workPoolSummaryCollection).Doc(workpoolID).Get(ctx)
+	if status.Code(err) == codes.NotFound {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var doc WorkPoolSummary
+	if err := snap.DataTo(&doc); err != nil {
+		return nil, err
+	}
+	return &doc, nil
 }
 
 func (s *FirestoreWorkPoolSummaryStore) Save(ctx context.Context, summary *WorkPoolSummary) error {
