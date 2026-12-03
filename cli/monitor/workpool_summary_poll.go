@@ -124,15 +124,20 @@ func (a *Monitor) updateWorkPoolSummary(ctx context.Context, ws *WorkPoolWithSta
 		}
 	}
 
-	// If the pool just emptied (live workers last poll, none now), nothing
-	// can be running its tasks. Done before counting tasks so this summary
-	// reflects any tasks it kills.
-	a.reconcileIfEmptied(ctx, pool.WorkpoolID, workers)
-
 	// Task counts across all statuses for this workpool.
 	taskCounts, err := a.tasks.CountByWorkpool(ctx, pool.WorkpoolID)
 	if err != nil {
 		return err
+	}
+
+	// With no live workers, nothing can be running the pool's tasks. Kill any
+	// that claim to be, and recount so this summary reflects it.
+	if liveWorkerCount(workers) == 0 && activeTaskCount(taskCounts) > 0 {
+		if a.killTasksWithNoLiveWorkers(ctx, pool.WorkpoolID) > 0 {
+			if taskCounts, err = a.tasks.CountByWorkpool(ctx, pool.WorkpoolID); err != nil {
+				return err
+			}
+		}
 	}
 
 	// idle only when no non-terminal workers, tasks or batches remain. A
@@ -266,61 +271,61 @@ func liveWorkerCount(workers []*Worker) int {
 	return n
 }
 
-// liveWorkersInSummary is liveWorkerCount for the worker counts recorded in a
-// WorkPoolSummary.
-func liveWorkersInSummary(s *WorkPoolSummary) int {
+// activeTaskCount sums the claimed/running/writing entries of a task status
+// count map.
+func activeTaskCount(counts map[string]int) int {
 	n := 0
-	for _, counts := range [][]StateCount{s.PreemptibleWorkers, s.NonpreemptibleWorkers} {
-		for _, c := range counts {
-			if c.State == "started" {
-				n += c.Count
-			}
-		}
+	for _, s := range activeTasks {
+		n += counts[string(s)]
 	}
 	return n
 }
 
-// emptiedPoolKillReason is recorded as the failure_reason of tasks killed by
-// reconcileIfEmptied.
-const emptiedPoolKillReason = "Workpool has no live workers, so this task was not actually running"
+// noLiveWorkersKillReason is recorded as the failure_reason of tasks killed by
+// killTasksWithNoLiveWorkers.
+const noLiveWorkersKillReason = "Workpool has no live workers, so this task was not actually running"
 
-// reconcileIfEmptied handles a workpool going from >0 live workers in its last
-// summary to 0 now. No worker can be running its tasks, so any task still
-// claimed/running/writing is an inconsistency (e.g. a lost update) that
-// nothing else would ever resolve: mark those tasks killed. Each kill
-// re-checks, in a transaction, that the task is still active, so one that
-// finished or was reset since it was listed is left alone. Errors are logged;
-// they don't fail the summary.
+// killTasksWithNoLiveWorkers is called when a workpool has no live workers
+// but some tasks are claimed/running/writing. No worker can be running them,
+// so this is an inconsistency (e.g. a lost update) that nothing else would
+// ever resolve: mark those tasks killed. Each kill re-checks, in a
+// transaction, that the task is still active, so one that finished or was
+// reset since it was listed is left alone. Returns how many tasks were
+// killed. Errors go to the monitor log; they don't fail the summary.
 //
-// Known race, deliberately not handled: a worker that registers and claims a
-// task after the workers were listed (and found to be zero) but before the
-// tasks are listed would have that task killed out from under it; its next
-// write would get ErrTaskNotOwned and it would drop the task. A pool that has
-// just drained to zero workers is unlikely to be gaining one in that window,
-// so this isn't worth an extra read per task to guard against.
-func (a *Monitor) reconcileIfEmptied(ctx context.Context, workpoolID string, workers []*Worker) {
-	if liveWorkerCount(workers) > 0 {
-		return
-	}
-	prev, err := a.workPoolSummaries.Get(ctx, workpoolID)
-	if err != nil {
-		a.errorLog.Add("workpool summary poll: pool %s: get previous summary: %v", workpoolID, err)
-		return
-	}
-	if prev == nil || liveWorkersInSummary(prev) == 0 {
-		return
-	}
-
+// This also runs when a pool is starting up from zero workers, so it guards
+// against a new worker that registered and claimed a task after the caller
+// listed workers: the workers are listed again *after* the active tasks, and
+// if any is live the pass is skipped (the next poll re-evaluates). A worker
+// registers before it claims, so any claim the task list could include is
+// visible to that second listing. What remains is a task that was active
+// with a dead owner when listed, then reset and re-claimed by a new worker
+// before its kill — vanishingly unlikely, and deliberately not handled.
+func (a *Monitor) killTasksWithNoLiveWorkers(ctx context.Context, workpoolID string) int {
 	tasks, err := a.tasks.ListActiveByWorkpool(ctx, workpoolID)
 	if err != nil {
-		a.errorLog.Add("workpool summary poll: pool %s emptied: list active tasks: %v", workpoolID, err)
-		return
+		a.errorLog.Add("workpool summary poll: pool %s has no live workers: list active tasks: %v", workpoolID, err)
+		return 0
 	}
+	if len(tasks) == 0 {
+		return 0
+	}
+	workers, err := a.workers.ListAllForWorkpool(ctx, workpoolID)
+	if err != nil {
+		a.errorLog.Add("workpool summary poll: pool %s has no live workers: re-list workers: %v", workpoolID, err)
+		return 0
+	}
+	if liveWorkerCount(workers) > 0 {
+		log.Printf("workpool summary poll: pool %s gained a live worker while checking for orphaned tasks; skipping", workpoolID)
+		return 0
+	}
+
+	killedCount := 0
 	jobIDs := make(map[string]bool)
 	for _, t := range tasks {
-		killed, err := a.tasks.KillIfActive(ctx, t.TaskID, emptiedPoolKillReason)
+		killed, err := a.tasks.KillIfActive(ctx, t.TaskID, noLiveWorkersKillReason)
 		if err != nil {
-			a.errorLog.Add("workpool summary poll: pool %s emptied: kill task %s: %v", workpoolID, t.TaskID, err)
+			a.errorLog.Add("workpool summary poll: pool %s has no live workers: kill task %s: %v", workpoolID, t.TaskID, err)
 			continue
 		}
 		if !killed {
@@ -331,6 +336,7 @@ func (a *Monitor) reconcileIfEmptied(ctx context.Context, workpoolID string, wor
 		a.errorLog.Add("workpool summary poll: WARNING: workpool %s has no live workers but task %s (job %s) was %s (owner %q); marked it killed",
 			workpoolID, t.TaskID, t.JobID, t.Status, t.OwningWorkerID)
 		a.stats.Add(PollerWorkPoolSummary, "orphaned_tasks_killed", 1)
+		killedCount++
 		jobIDs[t.JobID] = true
 	}
 
@@ -340,10 +346,11 @@ func (a *Monitor) reconcileIfEmptied(ctx context.Context, workpoolID string, wor
 	if a.jobSummaries != nil {
 		for jobID := range jobIDs {
 			if err := a.reviveJobSummary(ctx, jobID); err != nil {
-				a.errorLog.Add("workpool summary poll: pool %s emptied: recompute job summary %s: %v", workpoolID, jobID, err)
+				a.errorLog.Add("workpool summary poll: pool %s has no live workers: recompute job summary %s: %v", workpoolID, jobID, err)
 			}
 		}
 	}
+	return killedCount
 }
 
 // RunWorkPoolSummaryPoll runs one workpool-summary pass. Exported for functional tests.

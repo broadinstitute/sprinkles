@@ -891,21 +891,6 @@ func NewFirestoreWorkPoolSummaryStore(fs *firestore.Client) *FirestoreWorkPoolSu
 	return &FirestoreWorkPoolSummaryStore{fs: fs}
 }
 
-func (s *FirestoreWorkPoolSummaryStore) Get(ctx context.Context, workpoolID string) (*WorkPoolSummary, error) {
-	snap, err := s.fs.Collection(workPoolSummaryCollection).Doc(workpoolID).Get(ctx)
-	if status.Code(err) == codes.NotFound {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var doc WorkPoolSummary
-	if err := snap.DataTo(&doc); err != nil {
-		return nil, err
-	}
-	return &doc, nil
-}
-
 func (s *FirestoreWorkPoolSummaryStore) Save(ctx context.Context, summary *WorkPoolSummary) error {
 	_, err := s.fs.Collection(workPoolSummaryCollection).Doc(summary.WorkpoolID).Set(ctx, summary)
 	return err

@@ -732,15 +732,6 @@ func newFakeWorkPoolSummaryStore() *FakeWorkPoolSummaryStore {
 	return &FakeWorkPoolSummaryStore{}
 }
 
-func (f *FakeWorkPoolSummaryStore) Get(_ context.Context, workpoolID string) (*WorkPoolSummary, error) {
-	for _, s := range f.Summaries {
-		if s.WorkpoolID == workpoolID {
-			return s, nil
-		}
-	}
-	return nil, nil
-}
-
 func (f *FakeWorkPoolSummaryStore) Save(_ context.Context, s *WorkPoolSummary) error {
 	for i, existing := range f.Summaries {
 		if existing.WorkpoolID == s.WorkpoolID {

@@ -337,28 +337,6 @@ func TestAdapterRoundTrips(t *testing.T) {
 		}
 	})
 
-	t.Run("WorkPoolSummaryStore_Get", func(t *testing.T) {
-		summaries := monitor.NewFirestoreWorkPoolSummaryStore(fs)
-		poolID := "pool-" + randomID()
-		got, err := summaries.Get(ctx, poolID)
-		if err != nil || got != nil {
-			t.Fatalf("Get(missing): want (nil, nil), got (%v, %v)", got, err)
-		}
-		if err := summaries.Save(ctx, &monitor.WorkPoolSummary{
-			WorkpoolID:         poolID,
-			PreemptibleWorkers: []monitor.StateCount{{State: "started", Count: 2}},
-		}); err != nil {
-			t.Fatalf("Save: %v", err)
-		}
-		got, err = summaries.Get(ctx, poolID)
-		if err != nil || got == nil {
-			t.Fatalf("Get: want summary, got (%v, %v)", got, err)
-		}
-		if len(got.PreemptibleWorkers) != 1 || got.PreemptibleWorkers[0].Count != 2 {
-			t.Errorf("PreemptibleWorkers: got %+v", got.PreemptibleWorkers)
-		}
-	})
-
 	t.Run("TaskStore", func(t *testing.T) {
 		tasks := monitor.NewFirestoreTaskStore(fs, nil)
 		workerID := "worker-" + randomID()

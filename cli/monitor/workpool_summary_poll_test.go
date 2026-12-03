@@ -49,9 +49,9 @@ func TestWorkPoolSummary_ExpectedWorkersExcludeExited(t *testing.T) {
 	assert.Equal(t, 1, s.ExpectedNonpreemptibleWorkers)
 }
 
-// When a pool goes from live workers in its last summary to none, any task
-// still claimed/running/writing can't really be running: it's killed.
-func TestWorkPoolSummary_PoolEmptied_ActiveTasksKilled(t *testing.T) {
+// With no live workers, any task still claimed/running/writing can't really
+// be running: it's killed. Pending tasks and other pools are untouched.
+func TestWorkPoolSummary_NoLiveWorkers_ActiveTasksKilled(t *testing.T) {
 	w := newWorld()
 	w.Pools.AddActive(defaultPool("pool-1"))
 	w.Workers.Add(&Worker{WorkerID: "w1", WorkpoolID: "pool-1", Status: "started"})
@@ -60,7 +60,7 @@ func TestWorkPoolSummary_PoolEmptied_ActiveTasksKilled(t *testing.T) {
 	w.Tasks.Add(&Task{TaskID: "t-pending", JobID: "j1", WorkpoolID: "pool-1", Status: TaskStatusPending})
 	w.Tasks.Add(&Task{TaskID: "t-other-pool", JobID: "j2", WorkpoolID: "pool-2", Status: TaskStatusRunning})
 
-	// First poll: a live worker, so nothing is touched.
+	// A live worker: nothing is touched.
 	require.NoError(t, w.A.RunWorkPoolSummaryPoll(context.Background()))
 	assert.Equal(t, TaskStatusRunning, w.Tasks.MustGet("t-running").Status)
 	assert.Equal(t, TaskStatusClaimed, w.Tasks.MustGet("t-unowned").Status)
@@ -76,10 +76,9 @@ func TestWorkPoolSummary_PoolEmptied_ActiveTasksKilled(t *testing.T) {
 	assert.Equal(t, TaskStatusRunning, w.Tasks.MustGet("t-other-pool").Status)
 
 	// The summary written in the same pass already reflects the kills.
-	s, err := w.WorkPoolSummaries.Get(context.Background(), "pool-1")
-	require.NoError(t, err)
+	require.Len(t, w.WorkPoolSummaries.Summaries, 1)
 	counts := map[string]int{}
-	for _, c := range s.Tasks {
+	for _, c := range w.WorkPoolSummaries.Summaries[0].Tasks {
 		counts[c.State] = c.Count
 	}
 	assert.Equal(t, map[string]int{"killed": 2, "pending": 1}, counts)
@@ -87,7 +86,7 @@ func TestWorkPoolSummary_PoolEmptied_ActiveTasksKilled(t *testing.T) {
 	// Each kill is reported in the monitor log shown in the UI.
 	var warnings []string
 	for _, e := range w.A.ErrorLog().Entries() {
-		if strings.Contains(e.Message, "has no live workers") {
+		if strings.Contains(e.Message, "has no live workers but task") {
 			warnings = append(warnings, e.Message)
 		}
 	}
@@ -96,16 +95,62 @@ func TestWorkPoolSummary_PoolEmptied_ActiveTasksKilled(t *testing.T) {
 	assert.Contains(t, strings.Join(warnings, "\n"), "t-unowned")
 }
 
-// Only the transition triggers it: a pool that already had no live workers
-// last time is left alone (no repeated scanning every poll).
-func TestWorkPoolSummary_PoolAlreadyEmpty_NotReconciled(t *testing.T) {
+// A pool that already had no live workers (no transition) is cleaned up too —
+// e.g. a task stuck "running" from before, or a pool terminated after its
+// workers were gone.
+func TestWorkPoolSummary_AlreadyNoWorkers_ActiveTasksKilled(t *testing.T) {
 	w := newWorld()
 	w.Pools.AddActive(defaultPool("pool-1"))
 	w.Workers.Add(&Worker{WorkerID: "w1", WorkpoolID: "pool-1", Status: "stopped"})
 	w.Tasks.Add(&Task{TaskID: "t1", JobID: "j1", WorkpoolID: "pool-1", Status: TaskStatusRunning, OwningWorkerID: "w1"})
 
 	require.NoError(t, w.A.RunWorkPoolSummaryPoll(context.Background()))
+
+	assert.Equal(t, TaskStatus("killed"), w.Tasks.MustGet("t1").Status)
+}
+
+// workerRegistersDuringListStore simulates a new worker registering and
+// claiming a task after the poll listed workers (and saw none) but before it
+// listed the active tasks — e.g. a pool starting up from zero.
+type workerRegistersDuringListStore struct {
+	*FakeTaskStore
+	workers *FakeWorkerStore
+}
+
+func (s workerRegistersDuringListStore) ListActiveByWorkpool(ctx context.Context, workpoolID string) ([]*Task, error) {
+	s.workers.Add(&Worker{WorkerID: "w-new", WorkpoolID: workpoolID, Status: "started"})
+	s.FakeTaskStore.Add(&Task{TaskID: "t-new", JobID: "j1", WorkpoolID: workpoolID, Status: TaskStatusClaimed, OwningWorkerID: "w-new"})
+	return s.FakeTaskStore.ListActiveByWorkpool(ctx, workpoolID)
+}
+
+func TestWorkPoolSummary_WorkerAppearsDuringCheck_NothingKilled(t *testing.T) {
+	w := newWorld()
+	w.Pools.AddActive(defaultPool("pool-1"))
+	w.Tasks.Add(&Task{TaskID: "t-old", JobID: "j1", WorkpoolID: "pool-1", Status: TaskStatusRunning, OwningWorkerID: "w-dead"})
+	w.A.tasks = workerRegistersDuringListStore{w.Tasks, w.Workers}
+
 	require.NoError(t, w.A.RunWorkPoolSummaryPoll(context.Background()))
 
-	assert.Equal(t, TaskStatusRunning, w.Tasks.MustGet("t1").Status)
+	// The pass is skipped entirely; the next poll re-evaluates.
+	assert.Equal(t, TaskStatusClaimed, w.Tasks.MustGet("t-new").Status)
+	assert.Equal(t, "w-new", w.Tasks.MustGet("t-new").OwningWorkerID)
+	assert.Equal(t, TaskStatusRunning, w.Tasks.MustGet("t-old").Status)
+}
+
+// Healthy pools pay nothing extra: with no active tasks the active-task list
+// is never queried, even with zero workers.
+type failingActiveListStore struct{ *FakeTaskStore }
+
+func (s failingActiveListStore) ListActiveByWorkpool(context.Context, string) ([]*Task, error) {
+	panic("ListActiveByWorkpool should not be called")
+}
+
+func TestWorkPoolSummary_NoWorkersNoActiveTasks_NoQuery(t *testing.T) {
+	w := newWorld()
+	w.Pools.AddActive(defaultPool("pool-1"))
+	w.Tasks.Add(&Task{TaskID: "t1", JobID: "j1", WorkpoolID: "pool-1", Status: TaskStatusPending})
+	w.A.tasks = failingActiveListStore{w.Tasks}
+
+	require.NoError(t, w.A.RunWorkPoolSummaryPoll(context.Background()))
+	assert.Equal(t, TaskStatusPending, w.Tasks.MustGet("t1").Status)
 }

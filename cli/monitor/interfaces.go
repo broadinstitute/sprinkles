@@ -417,9 +417,6 @@ type WorkPoolSummaryHistory struct {
 
 // WorkPoolSummaryStore reads and writes WorkPoolSummary and WorkPoolSummaryHistory documents.
 type WorkPoolSummaryStore interface {
-	// Get returns the current WorkPoolSummary for a workpool, or nil if there
-	// is none yet.
-	Get(ctx context.Context, workpoolID string) (*WorkPoolSummary, error)
 	Save(ctx context.Context, summary *WorkPoolSummary) error
 	SaveHistory(ctx context.Context, history *WorkPoolSummaryHistory) error
 	// ListIdle returns all WorkPoolSummary documents whose state is idle.
