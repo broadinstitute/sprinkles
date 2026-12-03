@@ -2,6 +2,8 @@ package monitor
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -157,4 +159,88 @@ func TestJobSummaryPoll_UnwrittenTasksOfKilledJobCountAsKilled(t *testing.T) {
 // computed from the tasks alone.
 func TestWithUnwrittenTasks_ZeroTaskCountIsIgnored(t *testing.T) {
 	assert.Equal(t, map[string]int{"success": 2}, withUnwrittenTasks(map[string]int{"success": 2}, 0))
+}
+
+// fakeJobResultWriter records job_summary.json writes, failing the first
+// failFirst attempts. onWrite, if set, runs at the start of each attempt.
+type fakeJobResultWriter struct {
+	failFirst int
+	attempts  int
+	written   []string
+	onWrite   func()
+}
+
+func (f *fakeJobResultWriter) WriteJobSummary(_ context.Context, jobID string) error {
+	f.attempts++
+	if f.onWrite != nil {
+		f.onWrite()
+	}
+	if f.attempts <= f.failFirst {
+		return errors.New("gcs unavailable")
+	}
+	f.written = append(f.written, jobID)
+	return nil
+}
+
+func finishedJobWorld(writer *fakeJobResultWriter) (*World, *recordingJobSummaries) {
+	w := newWorld()
+	store := &recordingJobSummaries{byID: map[string]*JobSummary{
+		"job-1": {JobID: "job-1", WorkpoolID: "pool-1", State: JobStatusInProgress},
+	}}
+	w.A.SetJobSummaryStore(store)
+	w.A.SetJobResultWriter(writer)
+	w.Tasks.Add(&Task{TaskID: "t1", JobID: "job-1", WorkpoolID: "pool-1", Status: "success"})
+	return w, store
+}
+
+// The file is written before the job is recorded as finished.
+func TestJobSummaryPoll_WritesFileBeforeMarkingTerminal(t *testing.T) {
+	writer := &fakeJobResultWriter{}
+	w, store := finishedJobWorld(writer)
+	writer.onWrite = func() {
+		assert.Equal(t, JobStatusInProgress, store.byID["job-1"].State, "state must not be terminal yet")
+	}
+
+	require.NoError(t, w.A.runJobSummaryPoll(context.Background()))
+
+	assert.Equal(t, []string{"job-1"}, writer.written)
+	assert.Equal(t, JobStatusSuccess, store.byID["job-1"].State)
+}
+
+// If the write fails the job isn't marked finished and nothing else is
+// updated, so the next poll retries it; the failure shows in the monitor log.
+func TestJobSummaryPoll_FailedWriteLeavesJobNonTerminalAndRetries(t *testing.T) {
+	writer := &fakeJobResultWriter{failFirst: 2}
+	w, store := finishedJobWorld(writer)
+
+	for i := 0; i < 2; i++ {
+		require.NoError(t, w.A.runJobSummaryPoll(context.Background()))
+		assert.Equal(t, JobStatusInProgress, store.byID["job-1"].State, "attempt %d", i+1)
+		assert.Zero(t, store.saves, "attempt %d must not save", i+1)
+	}
+	var logged int
+	for _, e := range w.A.ErrorLog().Entries() {
+		if strings.Contains(e.Message, "job_summary.json") && strings.Contains(e.Message, "job-1") {
+			logged++
+		}
+	}
+	assert.Equal(t, 2, logged)
+
+	// Third attempt succeeds and the job finishes.
+	require.NoError(t, w.A.runJobSummaryPoll(context.Background()))
+	assert.Equal(t, JobStatusSuccess, store.byID["job-1"].State)
+	assert.Equal(t, []string{"job-1"}, writer.written)
+	assert.Equal(t, 3, writer.attempts)
+}
+
+// Non-terminal jobs never write the file.
+func TestJobSummaryPoll_NonTerminalJobDoesNotWriteFile(t *testing.T) {
+	writer := &fakeJobResultWriter{}
+	w, store := finishedJobWorld(writer)
+	w.Tasks.Add(&Task{TaskID: "t2", JobID: "job-1", WorkpoolID: "pool-1", Status: TaskStatusRunning})
+
+	require.NoError(t, w.A.runJobSummaryPoll(context.Background()))
+
+	assert.Equal(t, JobStatusInProgress, store.byID["job-1"].State)
+	assert.Zero(t, writer.attempts)
 }

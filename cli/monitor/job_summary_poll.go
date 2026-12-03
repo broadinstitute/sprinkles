@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 )
@@ -19,7 +20,9 @@ func (a *Monitor) runJobSummaryPoll(ctx context.Context) error {
 
 	for _, summary := range summaries {
 		if err := a.updateJobSummary(ctx, summary); err != nil {
-			log.Printf("job summary poll: job %s: %v", summary.JobID, err)
+			// To the monitor log shown in the UI (which also logs it): a job
+			// that keeps failing here never reaches a terminal state.
+			a.errorLog.Add("job summary poll: job %s: %v", summary.JobID, err)
 		} else {
 			a.stats.Add(PollerJobSummary, "jobs_recomputed", 1)
 		}
@@ -69,6 +72,17 @@ func (a *Monitor) updateJobSummary(ctx context.Context, summary *JobSummary) err
 	newTasks := taskCountsFromMap(counts)
 	now := time.Now()
 
+	// Persist job_summary.json to GCS (the permanent record; Firestore is
+	// transient) *before* recording a terminal state. If the write fails the
+	// stored state is left as it was, so a job that was still running stays
+	// non-terminal and the next poll tries again; nothing else is updated,
+	// and no job_terminated event is published.
+	if IsTerminalJobStatus(newState) && a.jobResultWriter != nil {
+		if err := a.jobResultWriter.WriteJobSummary(ctx, summary.JobID); err != nil {
+			return fmt.Errorf("writing job_summary.json, so not marking the job %s: %w", newState, err)
+		}
+	}
+
 	summary.State = newState
 	summary.Tasks = newTasks
 	summary.LastUpdated = now
@@ -94,12 +108,6 @@ func (a *Monitor) updateJobSummary(ctx context.Context, summary *JobSummary) err
 	if IsTerminalJobStatus(newState) && a.jobTerminated != nil {
 		if err := a.jobTerminated.PublishJobTerminated(ctx, summary.JobID, summary.WorkpoolID); err != nil {
 			log.Printf("job summary poll: publish job_terminated for job %s: %v", summary.JobID, err)
-		}
-	}
-
-	if IsTerminalJobStatus(newState) && a.jobResultWriter != nil {
-		if err := a.jobResultWriter.WriteJobSummary(ctx, summary.JobID); err != nil {
-			log.Printf("job summary poll: writing job summary for job %s: %v", summary.JobID, err)
 		}
 	}
 	return nil

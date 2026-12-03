@@ -18,6 +18,9 @@ been deleted from the repo along with its docs).
 - **[deploying-dashboard-backend.md](deploying-dashboard-backend.md)** — how
   to build and deploy the dashboard-backend (with the embedded dashboard UI)
   to a remote server.
+- **[job-summary-file.md](job-summary-file.md)** — the `job_summary.json`
+  file the monitor writes to GCS when a job finishes: when it is written, and
+  its full format.
 - **[openapi.yaml](openapi.yaml)** — OpenAPI spec fragment for the dashboard
   REST API (partial; see `design/dashboard-api.md` for the fuller, current
   endpoint-by-endpoint reference).
