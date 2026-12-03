@@ -93,6 +93,11 @@ func (e *retryEnv) seedJob(t *testing.T, ctx context.Context, resultPath string,
 	if _, err := e.fs.Collection(sprinkles.JobCollection).Doc(jobID).Set(ctx, job); err != nil {
 		t.Fatalf("writing job: %v", err)
 	}
+	// A job always has its workpool, which outlives it.
+	workpool := sprinkles.WorkPool{WorkpoolID: job.WorkpoolID, MachineType: "n2-standard-2", Expiry: job.Expiry.Add(time.Hour)}
+	if _, err := e.fs.Collection(sprinkles.WorkpoolCollection).Doc(job.WorkpoolID).Set(ctx, workpool); err != nil {
+		t.Fatalf("writing workpool: %v", err)
+	}
 	taskIDs := make([]string, len(statuses))
 	for i, st := range statuses {
 		taskIDs[i] = uuid.New().String()
@@ -111,6 +116,38 @@ func (e *retryEnv) seedJob(t *testing.T, ctx context.Context, resultPath string,
 		t.Fatalf("writing job summary: %v", err)
 	}
 	return jobID, taskIDs
+}
+
+// expiry returns the expiry field of a document.
+func (e *retryEnv) expiry(t *testing.T, ctx context.Context, collection, id string) time.Time {
+	t.Helper()
+	snap, err := e.fs.Collection(collection).Doc(id).Get(ctx)
+	if err != nil {
+		t.Fatalf("getting %s/%s: %v", collection, id, err)
+	}
+	v, err := snap.DataAt("expiry")
+	if err != nil {
+		t.Fatalf("%s/%s has no expiry: %v", collection, id, err)
+	}
+	ts, ok := v.(time.Time)
+	if !ok {
+		t.Fatalf("%s/%s expiry is %T, not a time", collection, id, v)
+	}
+	return ts
+}
+
+// workpoolOf returns the ID of the workpool a job references.
+func (e *retryEnv) workpoolOf(t *testing.T, ctx context.Context, jobID string) string {
+	t.Helper()
+	snap, err := e.fs.Collection(sprinkles.JobCollection).Doc(jobID).Get(ctx)
+	if err != nil {
+		t.Fatalf("getting job %s: %v", jobID, err)
+	}
+	id, err := snap.DataAt("workpool_id")
+	if err != nil {
+		t.Fatalf("job %s has no workpool_id: %v", jobID, err)
+	}
+	return id.(string)
 }
 
 func (e *retryEnv) taskStatus(t *testing.T, ctx context.Context, taskID string) sprinkles.Task {
@@ -169,6 +206,16 @@ func TestRetryJob_ResetsOnlyFailedTasks(t *testing.T) {
 		}
 	}
 
+	// The job's expiry was extended by a week, and its workpool must outlive it.
+	jobExpiry := env.expiry(t, ctx, sprinkles.JobCollection, jobID)
+	poolExpiry := env.expiry(t, ctx, sprinkles.WorkpoolCollection, env.workpoolOf(t, ctx, jobID))
+	if !jobExpiry.After(time.Now().Add(6 * 24 * time.Hour)) {
+		t.Errorf("job expiry not extended: %v", jobExpiry)
+	}
+	if !poolExpiry.After(jobExpiry) {
+		t.Errorf("workpool expiry %v should be after job expiry %v", poolExpiry, jobExpiry)
+	}
+
 	snap, err := env.fs.Collection("JobSummary").Doc(jobID).Get(ctx)
 	if err != nil {
 		t.Fatalf("getting job summary: %v", err)
@@ -195,6 +242,54 @@ func TestRetryJob_NotFound(t *testing.T) {
 	env := newRetryEnv(t, ctx)
 	if status, _ := env.post(t, "/api/v1/job/no-such-job/retry", nil); status != http.StatusNotFound {
 		t.Errorf("want 404, got %d", status)
+	}
+}
+
+// A retry must not shorten a workpool's expiry: another job may keep it alive
+// for longer than this one would.
+func TestRetryJob_DoesNotShortenWorkpoolExpiry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	env := newRetryEnv(t, ctx)
+
+	jobID, _ := env.seedJob(t, ctx, env.gcsBase+"/keep-"+randomSuffix(), []string{sprinkles.StatusFailed}, monitor.JobStatusFailed)
+	poolID := env.workpoolOf(t, ctx, jobID)
+	far := time.Now().Add(90 * 24 * time.Hour).UTC().Truncate(time.Microsecond)
+	if _, err := env.fs.Collection(sprinkles.WorkpoolCollection).Doc(poolID).Update(ctx, []firestore.Update{{Path: "expiry", Value: far}}); err != nil {
+		t.Fatalf("setting workpool expiry: %v", err)
+	}
+
+	if status, out := env.post(t, "/api/v1/job/"+jobID+"/retry", nil); status != http.StatusOK {
+		t.Fatalf("retry: want 200, got %d: %v", status, out)
+	}
+	if got := env.expiry(t, ctx, sprinkles.WorkpoolCollection, poolID); !got.Equal(far) {
+		t.Errorf("workpool expiry changed from %v to %v", far, got)
+	}
+}
+
+// If the job's workpool no longer exists, the retry fails before changing
+// anything: no task is reset and no expiry is extended.
+func TestRetryJob_MissingWorkpoolFailsFast(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	env := newRetryEnv(t, ctx)
+
+	jobID, taskIDs := env.seedJob(t, ctx, env.gcsBase+"/gone-"+randomSuffix(), []string{sprinkles.StatusFailed}, monitor.JobStatusFailed)
+	poolID := env.workpoolOf(t, ctx, jobID)
+	if _, err := env.fs.Collection(sprinkles.WorkpoolCollection).Doc(poolID).Delete(ctx); err != nil {
+		t.Fatalf("deleting workpool: %v", err)
+	}
+	jobExpiryBefore := env.expiry(t, ctx, sprinkles.JobCollection, jobID)
+
+	status, out := env.post(t, "/api/v1/job/"+jobID+"/retry", nil)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("retry with missing workpool: want 500, got %d: %v", status, out)
+	}
+	if got := env.taskStatus(t, ctx, taskIDs[0]).Status; got != sprinkles.StatusFailed {
+		t.Errorf("task must not be reset when the retry fails: got %s", got)
+	}
+	if got := env.expiry(t, ctx, sprinkles.JobCollection, jobID); !got.Equal(jobExpiryBefore) {
+		t.Errorf("job expiry must not change when the retry fails: %v -> %v", jobExpiryBefore, got)
 	}
 }
 
@@ -228,6 +323,12 @@ func TestSubmitJob_ResubmissionRetriesExistingJob(t *testing.T) {
 	jobID := out["id"].(string)
 	if out["retried"] == true {
 		t.Fatalf("first submit should not be a retry: %v", out)
+	}
+	// The new job's workpool outlives it.
+	jobExpiry := env.expiry(t, ctx, sprinkles.JobCollection, jobID)
+	poolExpiry := env.expiry(t, ctx, sprinkles.WorkpoolCollection, env.workpoolOf(t, ctx, jobID))
+	if !poolExpiry.After(jobExpiry) {
+		t.Errorf("workpool expiry %v should be after job expiry %v", poolExpiry, jobExpiry)
 	}
 
 	snap, err := env.fs.Collection(sprinkles.JobCollection).Doc(jobID).Get(ctx)

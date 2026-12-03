@@ -1254,6 +1254,7 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 	}
 
 	now := time.Now()
+	jobExpiry := now.Add(jobExpiryTTL)
 	workpool := sprinkles.WorkPool{
 		WorkpoolID:             workpoolID,
 		ProjectID:              req.Workpool.ProjectID,
@@ -1270,7 +1271,7 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		GCSMounts:              req.Workpool.GCSMounts,
 		Labels:                 req.Workpool.Labels,
 		WorkpoolSpecHash:       workpoolSpecHash,
-		Expiry:                 now.Add(7 * 24 * time.Hour),
+		Expiry:                 jobExpiry.Add(workpoolExpiryMargin),
 		Region:                 req.Workpool.Region,
 		Zones:                  req.Workpool.Zones,
 
@@ -1296,7 +1297,7 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		Name:       req.Name,
 		WorkpoolID: workpoolID,
 		CreatedAt:  now,
-		Expiry:     now.Add(7 * 24 * time.Hour),
+		Expiry:     jobExpiry,
 		TaskCount:  len(req.Tasks),
 		Resources:  ensureSlotsResource(req.Resources),
 		Labels:     req.Labels,
@@ -1313,7 +1314,7 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		WorkpoolID:  workpoolID,
 		Name:        req.Name,
 		CreatedAt:   now,
-		Expiry:      now.Add(7 * 24 * time.Hour),
+		Expiry:      jobExpiry,
 		LastUpdated: now,
 		State:       monitor.JobStatusPending,
 		Tasks:       []monitor.StateCount{{State: "pending", Count: len(req.Tasks)}},
@@ -1530,6 +1531,43 @@ func (s *dashboardServer) writeTasks(ctx context.Context, job *sprinkles.Job, re
 	return nil
 }
 
+// jobExpiryTTL is how long a job's Firestore documents (job, summary, tasks)
+// live from submission, and again from each retry.
+const jobExpiryTTL = 7 * 24 * time.Hour
+
+// workpoolExpiryMargin is how much longer than a job its workpool lives. The
+// workers need the workpool for as long as the job has tasks to run, and the
+// monitor reads it when the job finishes (job_summary.json includes the
+// workpool config), so the workpool must never expire first.
+const workpoolExpiryMargin = 24 * time.Hour
+
+// extendWorkpoolExpiry makes the workpool outlive a job that now expires at
+// jobExpiry: it sets the workpool's expiry to jobExpiry + workpoolExpiryMargin
+// unless it is already later (it never shortens it). Returns false, and no
+// error, if the workpool document doesn't exist.
+func (s *dashboardServer) extendWorkpoolExpiry(ctx context.Context, workpoolID string, jobExpiry time.Time) (found bool, err error) {
+	ref := s.fs.Collection(sprinkles.WorkpoolCollection).Doc(workpoolID)
+	want := jobExpiry.Add(workpoolExpiryMargin)
+	err = s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		found = true // reset on transaction retry
+		snap, err := tx.Get(ref)
+		if grpcstatus.Code(err) == codes.NotFound {
+			found = false
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cur, err := snap.DataAt("expiry"); err == nil {
+			if t, ok := cur.(time.Time); ok && !t.Before(want) {
+				return nil
+			}
+		}
+		return tx.Update(ref, []firestore.Update{{Path: "expiry", Value: want}})
+	})
+	return found, err
+}
+
 // retryJob puts a job's error/failed/killed tasks back to pending so they run
 // again, leaving success, pending and in-flight tasks alone. If anything was
 // reset it also deletes the stale job_summary.json, extends the expiry of the
@@ -1541,6 +1579,20 @@ func (s *dashboardServer) retryJob(ctx context.Context, job *sprinkles.Job) (sub
 	retryable, err := sprinkles.RetryableTasks(ctx, s.fs, job.JobID)
 	if err != nil {
 		return resp, fmt.Errorf("listing tasks: %w", err)
+	}
+
+	// The job and its tasks get this expiry if anything is retried. Their
+	// workpool has to outlive them, so extend it first: if it no longer exists
+	// (or the write fails) the retry fails before anything has changed.
+	newExpiry := time.Now().Add(jobExpiryTTL)
+	if len(retryable) > 0 && job.WorkpoolID != "" {
+		found, err := s.extendWorkpoolExpiry(ctx, job.WorkpoolID, newExpiry)
+		if err != nil {
+			return resp, fmt.Errorf("extending workpool expiry: %w", err)
+		}
+		if !found {
+			return resp, fmt.Errorf("workpool %s of job %s no longer exists", job.WorkpoolID, job.JobID)
+		}
 	}
 	// Delete the summary before touching any task: if this fails nothing has
 	// changed, and if a later step fails a repeat call deletes it again.
@@ -1563,7 +1615,6 @@ func (s *dashboardServer) retryJob(ctx context.Context, job *sprinkles.Job) (sub
 	}
 
 	if n > 0 {
-		newExpiry := time.Now().Add(7 * 24 * time.Hour)
 		if _, err := s.fs.Collection(sprinkles.JobCollection).Doc(job.JobID).Update(ctx, []firestore.Update{{Path: "expiry", Value: newExpiry}}); err != nil {
 			return resp, fmt.Errorf("extending job expiry: %w", err)
 		}
