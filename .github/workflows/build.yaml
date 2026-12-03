@@ -3,11 +3,11 @@ name: build
 on:
   push:
     paths:
-      - "v100/**"
+      - "cli/**"
       - ".github/workflows/build.yaml"
   pull_request:
     paths:
-      - "v100/**"
+      - "cli/**"
       - ".github/workflows/build.yaml"
 
 jobs:
@@ -15,14 +15,14 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: v100
+        working-directory: cli
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: v100/go.mod
+          go-version-file: cli/go.mod
 
       - name: Set up Java (Firestore emulator requires a Java 21+ JRE)
         uses: actions/setup-java@v4
