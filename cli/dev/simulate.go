@@ -254,7 +254,7 @@ func runSimWorker(ctx context.Context, cfg simConfig, batchID string, fsClient *
 			InstanceName:    "sim-" + workerID[:8],
 			Status:          "started",
 			Expiry:          now.Add(7 * 24 * time.Hour),
-			HeartbeatExpiry: now.Add(workerHeartbeatPeriod),
+			HeartbeatExpiry: now.Add(sprinkles.HeartbeatTTL),
 		}); err != nil {
 			log.Printf("simulate: writing worker doc: %v", err)
 			if !simSleep(ctx, 2*time.Second) {
@@ -279,7 +279,7 @@ func runSimWorker(ctx context.Context, cfg simConfig, batchID string, fsClient *
 					return
 				case <-ticker.C:
 					if _, err := workerDoc.Update(heartbeatCtx, []firestore.Update{
-						{Path: "heartbeat_expiry", Value: time.Now().Add(workerHeartbeatPeriod)},
+						{Path: "heartbeat_expiry", Value: time.Now().Add(sprinkles.HeartbeatTTL)},
 					}); err != nil {
 						log.Printf("simulate: heartbeat for %s: %v", workerID[:8], err)
 					}
@@ -331,33 +331,30 @@ func simWorkerLifetime(ctx context.Context, preemptCtx context.Context, cfg simC
 			continue
 		}
 
-		currentState := sprinkles.StatusClaimed
 		taskStart := time.Now()
 
 		if !simSleep(preemptCtx, jitter(cfg.meanLocalization, cfg.timingVariancePct)) {
-			queue.RecordFailed(ctx, claimed.TaskID, "simulated preemption", currentState) //nolint:errcheck
+			queue.RecordFailed(ctx, claimed.TaskID, workerID, "simulated preemption") //nolint:errcheck
 			return
 		}
 
-		if err := queue.UpdateState(preemptCtx, claimed.TaskID, sprinkles.StatusClaimed, sprinkles.StatusRunning); err != nil {
+		if err := queue.UpdateState(preemptCtx, claimed.TaskID, workerID, sprinkles.StatusClaimed, sprinkles.StatusRunning); err != nil {
 			log.Printf("simulate: claimed→running: %v", err)
 			continue
 		}
-		currentState = sprinkles.StatusRunning
 
 		if !simSleep(preemptCtx, jitter(cfg.meanExecution, cfg.timingVariancePct)) {
-			queue.RecordFailed(ctx, claimed.TaskID, "simulated preemption", currentState) //nolint:errcheck
+			queue.RecordFailed(ctx, claimed.TaskID, workerID, "simulated preemption") //nolint:errcheck
 			return
 		}
 
-		if err := queue.UpdateState(preemptCtx, claimed.TaskID, sprinkles.StatusRunning, sprinkles.StatusWriting); err != nil {
+		if err := queue.UpdateState(preemptCtx, claimed.TaskID, workerID, sprinkles.StatusRunning, sprinkles.StatusWriting); err != nil {
 			log.Printf("simulate: running→writing: %v", err)
 			continue
 		}
-		currentState = sprinkles.StatusWriting
 
 		if !simSleep(preemptCtx, jitter(cfg.meanUpload, cfg.timingVariancePct)) {
-			queue.RecordFailed(ctx, claimed.TaskID, "simulated preemption", currentState) //nolint:errcheck
+			queue.RecordFailed(ctx, claimed.TaskID, workerID, "simulated preemption") //nolint:errcheck
 			return
 		}
 
@@ -367,23 +364,25 @@ func simWorkerLifetime(ctx context.Context, preemptCtx context.Context, cfg simC
 			exitCode = 1
 		}
 
-		if exitCode != 0 {
-			if err := queue.RecordError(preemptCtx, claimed.TaskID, exitCode); err != nil {
-				log.Printf("simulate: recording error: %v", err)
-			}
-		} else {
-			if err := queue.UpdateState(preemptCtx, claimed.TaskID, sprinkles.StatusWriting, sprinkles.StatusSuccess); err != nil {
-				log.Printf("simulate: writing→success: %v", err)
-			}
-		}
-
-		if err := queue.RecordResourceUsage(preemptCtx, claimed.TaskID, &sprinkles.ResourceUsage{
+		// Record usage before the final state: that clears the task's owner,
+		// after which this worker's writes to it are rejected.
+		if err := queue.RecordResourceUsage(preemptCtx, claimed.TaskID, workerID, &sprinkles.ResourceUsage{
 			StartTime:      taskStart,
 			EndTime:        time.Now(),
 			ElapsedSeconds: elapsed.Seconds(),
 			ExitCode:       exitCode,
 		}); err != nil {
 			log.Printf("simulate: recording resource usage: %v", err)
+		}
+
+		if exitCode != 0 {
+			if err := queue.RecordError(preemptCtx, claimed.TaskID, workerID, exitCode); err != nil {
+				log.Printf("simulate: recording error: %v", err)
+			}
+		} else {
+			if err := queue.UpdateState(preemptCtx, claimed.TaskID, workerID, sprinkles.StatusWriting, sprinkles.StatusSuccess); err != nil {
+				log.Printf("simulate: writing→success: %v", err)
+			}
 		}
 	}
 }

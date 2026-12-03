@@ -243,6 +243,35 @@ func TestAdapterRoundTrips(t *testing.T) {
 		if count != 1 {
 			t.Errorf("CountActive: want 1, got %d", count)
 		}
+
+		// MarkZombie only marks a worker that is still started and expired.
+		aliveWorker.Status = "started"
+		writeWorker(t, ctx, fs, aliveWorker)
+		if marked, err := workers.MarkZombie(ctx, aliveWorker.WorkerID, now); err != nil || marked {
+			t.Errorf("MarkZombie(alive worker): want (false, nil), got (%v, %v)", marked, err)
+		}
+		if marked, err := workers.MarkZombie(ctx, expiredWorker.WorkerID, now); err != nil || !marked {
+			t.Errorf("MarkZombie(expired worker): want (true, nil), got (%v, %v)", marked, err)
+		}
+		// Already zombie: not marked again.
+		if marked, err := workers.MarkZombie(ctx, expiredWorker.WorkerID, now); err != nil || marked {
+			t.Errorf("MarkZombie(zombie worker): want (false, nil), got (%v, %v)", marked, err)
+		}
+		statusOf := func(id string) string {
+			snap, err := fs.Collection(monitor.CollectionWorkers).Doc(id).Get(ctx)
+			if err != nil {
+				t.Fatalf("reading worker %s: %v", id, err)
+			}
+			var d fsWorkerDoc
+			snap.DataTo(&d)
+			return d.Status
+		}
+		if got := statusOf(expiredWorker.WorkerID); got != "zombie" {
+			t.Errorf("expired worker status: want zombie, got %s", got)
+		}
+		if got := statusOf(aliveWorker.WorkerID); got != "started" {
+			t.Errorf("alive worker status: want started, got %s", got)
+		}
 	})
 
 	t.Run("TaskStore", func(t *testing.T) {
@@ -292,8 +321,15 @@ func TestAdapterRoundTrips(t *testing.T) {
 			t.Errorf("CountPending: want 1, got %d", count)
 		}
 
-		if err := tasks.ResetToPending(ctx, claimedTask.TaskID, jobID, monitor.TaskStatusClaimed); err != nil {
-			t.Fatalf("ResetToPending: %v", err)
+		// Stale expectations (wrong status, or wrong owner) leave the task alone.
+		if reset, err := tasks.ResetToPending(ctx, claimedTask.TaskID, jobID, workerID, monitor.TaskStatusRunning); err != nil || reset {
+			t.Errorf("ResetToPending(wrong status): want (false, nil), got (%v, %v)", reset, err)
+		}
+		if reset, err := tasks.ResetToPending(ctx, claimedTask.TaskID, jobID, "other-worker", monitor.TaskStatusClaimed); err != nil || reset {
+			t.Errorf("ResetToPending(wrong owner): want (false, nil), got (%v, %v)", reset, err)
+		}
+		if reset, err := tasks.ResetToPending(ctx, claimedTask.TaskID, jobID, workerID, monitor.TaskStatusClaimed); err != nil || !reset {
+			t.Fatalf("ResetToPending: want (true, nil), got (%v, %v)", reset, err)
 		}
 		snap, err := fs.Collection(monitor.CollectionTasks).Doc(claimedTask.TaskID).Get(ctx)
 		if err != nil {

@@ -114,6 +114,93 @@ func TestTaskRecovery_MixedWorkers_OnlyExpiredWorkerAffected(t *testing.T) {
 	assert.Equal(t, TaskStatusRunning, w.Tasks.MustGet("t-healthy").Status)
 }
 
+// heartbeatRaceWorkerStore simulates the worker heartbeating between
+// ListExpired and MarkZombie: ListExpired still returns the worker, but by the
+// time MarkZombie runs its heartbeat is fresh, so it is not marked.
+type heartbeatRaceWorkerStore struct {
+	*FakeWorkerStore
+}
+
+func (s heartbeatRaceWorkerStore) MarkZombie(ctx context.Context, workerID string, now time.Time) (bool, error) {
+	return s.FakeWorkerStore.MarkZombie(ctx, workerID, now.Add(-time.Hour))
+}
+
+func TestTaskRecovery_WorkerHeartbeatsBeforeMarked_TasksLeftAlone(t *testing.T) {
+	w := newWorld()
+	w.Workers.Add(&Worker{
+		WorkerID:        "w1",
+		WorkpoolID:      "pool-1",
+		Status:          "started",
+		HeartbeatExpiry: epoch.Add(-1 * time.Second),
+	})
+	w.Tasks.Add(&Task{TaskID: "t1", WorkpoolID: "pool-1", Status: TaskStatusRunning, OwningWorkerID: "w1"})
+	w.A.workers = heartbeatRaceWorkerStore{w.Workers}
+
+	require.NoError(t, w.A.runRequeueOrphanedTasks(context.Background()))
+
+	assert.Equal(t, "started", w.Workers.MustGet("w1").Status)
+	assert.Equal(t, TaskStatusRunning, w.Tasks.MustGet("t1").Status)
+	assert.Equal(t, "w1", w.Tasks.MustGet("t1").OwningWorkerID)
+	assert.Empty(t, w.Events.WorkpoolIncidents)
+	assert.Empty(t, w.Events.WorkerStopped)
+}
+
+// taskChangesAfterListStore simulates the task changing between ListByWorker
+// and ResetToPending — e.g. the worker finishes it — by applying mutate to
+// every listed task right after listing.
+type taskChangesAfterListStore struct {
+	*FakeTaskStore
+	mutate func(*Task)
+}
+
+func (s taskChangesAfterListStore) ListByWorker(ctx context.Context, workerID string, statuses []TaskStatus) ([]*Task, error) {
+	tasks, err := s.FakeTaskStore.ListByWorker(ctx, workerID, statuses)
+	s.FakeTaskStore.mu.Lock()
+	for _, t := range tasks {
+		s.mutate(s.FakeTaskStore.tasks[t.TaskID])
+	}
+	s.FakeTaskStore.mu.Unlock()
+	return tasks, err
+}
+
+func TestTaskRecovery_TaskCompletedAfterListing_NotResurrected(t *testing.T) {
+	w := newWorld()
+	w.Workers.Add(&Worker{
+		WorkerID:        "w1",
+		WorkpoolID:      "pool-1",
+		Status:          "started",
+		HeartbeatExpiry: epoch.Add(-1 * time.Second),
+	})
+	w.Tasks.Add(&Task{TaskID: "t1", WorkpoolID: "pool-1", Status: TaskStatusWriting, OwningWorkerID: "w1"})
+	w.A.tasks = taskChangesAfterListStore{w.Tasks, func(t *Task) {
+		t.Status = TaskStatus("success")
+		t.OwningWorkerID = ""
+	}}
+
+	require.NoError(t, w.A.runRequeueOrphanedTasks(context.Background()))
+
+	assert.Equal(t, TaskStatus("success"), w.Tasks.MustGet("t1").Status)
+}
+
+func TestTaskRecovery_TaskReclaimedAfterListing_NotReset(t *testing.T) {
+	w := newWorld()
+	w.Workers.Add(&Worker{
+		WorkerID:        "w1",
+		WorkpoolID:      "pool-1",
+		Status:          "started",
+		HeartbeatExpiry: epoch.Add(-1 * time.Second),
+	})
+	w.Tasks.Add(&Task{TaskID: "t1", WorkpoolID: "pool-1", Status: TaskStatusClaimed, OwningWorkerID: "w1"})
+	w.A.tasks = taskChangesAfterListStore{w.Tasks, func(t *Task) {
+		t.OwningWorkerID = "w2" // same status, different owner
+	}}
+
+	require.NoError(t, w.A.runRequeueOrphanedTasks(context.Background()))
+
+	assert.Equal(t, TaskStatusClaimed, w.Tasks.MustGet("t1").Status)
+	assert.Equal(t, "w2", w.Tasks.MustGet("t1").OwningWorkerID)
+}
+
 func TestTaskRecovery_PendingTaskNotReset(t *testing.T) {
 	w := newWorld()
 

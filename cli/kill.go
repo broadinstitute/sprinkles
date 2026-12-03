@@ -111,7 +111,7 @@ func KillJobWithClients(ctx context.Context, fsClient *firestore.Client, psClien
 		if err := doc.DataTo(&t); err != nil {
 			return killedCount, fmt.Errorf("reading task: %w", err)
 		}
-		if err := queue.RecordKilled(ctx, t.TaskID, true); err != nil {
+		if err := queue.RecordKilled(ctx, t.TaskID, ""); err != nil {
 			log.Printf("skipping task %s: %v", t.TaskID, err)
 			continue
 		}

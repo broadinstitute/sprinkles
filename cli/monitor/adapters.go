@@ -541,11 +541,26 @@ func (s *FirestoreWorkerStore) ListAllForWorkpool(ctx context.Context, workpoolI
 	return collectWorkers(iter)
 }
 
-func (s *FirestoreWorkerStore) MarkZombie(ctx context.Context, workerID string) error {
-	_, err := s.fs.Collection(workerCollection).Doc(workerID).Update(ctx, []firestore.Update{
-		{Path: "status", Value: "zombie"},
+func (s *FirestoreWorkerStore) MarkZombie(ctx context.Context, workerID string, now time.Time) (bool, error) {
+	ref := s.fs.Collection(workerCollection).Doc(workerID)
+	var marked bool
+	err := s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		marked = false // reset on transaction retry
+		snap, err := tx.Get(ref)
+		if err != nil {
+			return err
+		}
+		var f firestoreWorker
+		if err := snap.DataTo(&f); err != nil {
+			return err
+		}
+		if f.Status != "started" || !f.HeartbeatExpiry.Before(now) {
+			return nil
+		}
+		marked = true
+		return tx.Update(ref, []firestore.Update{{Path: "status", Value: "zombie"}})
 	})
-	return err
+	return marked, err
 }
 
 // ----- FirestoreTaskStore -----
@@ -626,17 +641,37 @@ func (s *FirestoreTaskStore) CountPending(ctx context.Context, workpoolID string
 	return count, nil
 }
 
-func (s *FirestoreTaskStore) ResetToPending(ctx context.Context, taskID, jobID string, oldStatus TaskStatus) error {
-	if _, err := s.fs.Collection(taskCollection).Doc(taskID).Update(ctx, []firestore.Update{
-		{Path: "status", Value: string(TaskStatusPending)},
-		{Path: "owning_worker_id", Value: ""},
-	}); err != nil {
-		return err
+func (s *FirestoreTaskStore) ResetToPending(ctx context.Context, taskID, jobID, workerID string, oldStatus TaskStatus) (bool, error) {
+	ref := s.fs.Collection(taskCollection).Doc(taskID)
+	var reset bool
+	err := s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		reset = false // reset on transaction retry
+		snap, err := tx.Get(ref)
+		if err != nil {
+			return err
+		}
+		var f firestoreTask
+		if err := snap.DataTo(&f); err != nil {
+			return err
+		}
+		if f.Status != string(oldStatus) || f.OwningWorkerID != workerID {
+			return nil
+		}
+		reset = true
+		return tx.Update(ref, []firestore.Update{
+			{Path: "status", Value: string(TaskStatusPending)},
+			{Path: "owning_worker_id", Value: ""},
+		})
+	})
+	if err != nil || !reset {
+		return false, err
 	}
 	if s.publisher != nil {
-		return s.publisher.PublishTaskStateUpdate(ctx, taskID, jobID, string(oldStatus), string(TaskStatusPending))
+		if err := s.publisher.PublishTaskStateUpdate(ctx, taskID, jobID, string(oldStatus), string(TaskStatusPending)); err != nil {
+			return true, err
+		}
 	}
-	return nil
+	return true, nil
 }
 
 func (s *FirestoreTaskStore) CountByJob(ctx context.Context, jobID string) (map[string]int, error) {

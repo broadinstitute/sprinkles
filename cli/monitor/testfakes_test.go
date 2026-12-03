@@ -558,14 +558,16 @@ func (s *FakeWorkerStore) CountActive(ctx context.Context, workpoolID string, no
 	return count, nil
 }
 
-func (s *FakeWorkerStore) MarkZombie(ctx context.Context, workerID string) error {
+func (s *FakeWorkerStore) MarkZombie(ctx context.Context, workerID string, now time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if w, ok := s.workers[workerID]; ok {
-		w.Status = "zombie"
+	w, ok := s.workers[workerID]
+	if !ok || w.Status != "started" || !w.HeartbeatExpiry.Before(now) {
+		return false, nil
 	}
-	return nil
+	w.Status = "zombie"
+	return true, nil
 }
 
 // ---- FakeTaskStore ----
@@ -629,17 +631,20 @@ func (s *FakeTaskStore) CountPending(ctx context.Context, workpoolID string) (in
 	return count, nil
 }
 
-func (s *FakeTaskStore) ResetToPending(ctx context.Context, taskID, jobID string, oldStatus TaskStatus) error {
+func (s *FakeTaskStore) ResetToPending(ctx context.Context, taskID, jobID, workerID string, oldStatus TaskStatus) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	t := s.tasks[taskID]
 	if t == nil {
-		return fmt.Errorf("task %s not found", taskID)
+		return false, fmt.Errorf("task %s not found", taskID)
+	}
+	if t.Status != oldStatus || t.OwningWorkerID != workerID {
+		return false, nil
 	}
 	t.Status = TaskStatusPending
 	t.OwningWorkerID = ""
-	return nil
+	return true, nil
 }
 
 func (s *FakeTaskStore) CountByWorkpool(ctx context.Context, workpoolID string) (map[string]int, error) {

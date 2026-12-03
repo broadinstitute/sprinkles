@@ -83,10 +83,23 @@ func (q *mockTaskQueue) ClaimTask(_ context.Context, jobID string, workerID stri
 	return nil, nil
 }
 
-func (q *mockTaskQueue) UpdateState(_ context.Context, taskID string, _ string, newState string) error {
+// owned returns the task if it is still owned by workerID, mirroring the
+// FirestoreTaskQueue's ownership check.
+func (q *mockTaskQueue) owned(taskID, workerID string) (*Task, error) {
 	t := q.taskByID(taskID)
 	if t == nil {
-		return fmt.Errorf("task %s not found", taskID)
+		return nil, fmt.Errorf("task %s not found", taskID)
+	}
+	if t.OwningWorkerID != workerID {
+		return nil, fmt.Errorf("task %s owned by %q, not %q: %w", taskID, t.OwningWorkerID, workerID, ErrTaskNotOwned)
+	}
+	return t, nil
+}
+
+func (q *mockTaskQueue) UpdateState(_ context.Context, taskID, workerID string, _ string, newState string) error {
+	t, err := q.owned(taskID, workerID)
+	if err != nil {
+		return err
 	}
 	t.Status = newState
 	if !IsActiveStatus(newState) {
@@ -95,37 +108,47 @@ func (q *mockTaskQueue) UpdateState(_ context.Context, taskID string, _ string, 
 	return nil
 }
 
-func (q *mockTaskQueue) RecordFailed(_ context.Context, taskID string, reason string, oldState string) error {
-	t := q.taskByID(taskID)
-	if t != nil {
-		t.Status = StatusFailed
-		t.OwningWorkerID = ""
+func (q *mockTaskQueue) RecordFailed(_ context.Context, taskID, workerID string, reason string) error {
+	t, err := q.owned(taskID, workerID)
+	if err != nil {
+		return err
 	}
+	oldState := t.Status
+	t.Status = StatusFailed
+	t.OwningWorkerID = ""
 	q.failedTasks = append(q.failedTasks, failedRecord{taskID: taskID, reason: reason, oldState: oldState})
 	return nil
 }
 
-func (q *mockTaskQueue) RecordError(_ context.Context, _ string, _ int) error {
-	return nil
-}
-
-func (q *mockTaskQueue) RecordKilled(_ context.Context, taskID string, _ bool) error {
-	t := q.taskByID(taskID)
-	if t != nil {
-		t.Status = StatusKilled
-		t.OwningWorkerID = ""
+func (q *mockTaskQueue) RecordError(_ context.Context, taskID, workerID string, _ int) error {
+	t, err := q.owned(taskID, workerID)
+	if err != nil {
+		return err
 	}
+	t.Status = StatusError
+	t.OwningWorkerID = ""
 	return nil
 }
 
-func (q *mockTaskQueue) RecordResourceUsage(_ context.Context, _ string, _ *ResourceUsage) error {
+func (q *mockTaskQueue) RecordKilled(_ context.Context, taskID, workerID string) error {
+	t, err := q.owned(taskID, workerID)
+	if err != nil {
+		return err
+	}
+	t.Status = StatusKilled
+	t.OwningWorkerID = ""
 	return nil
 }
 
-func (q *mockTaskQueue) RecordPriorResultSuccess(_ context.Context, taskID string) error {
-	t := q.taskByID(taskID)
-	if t == nil {
-		return fmt.Errorf("task %s not found", taskID)
+func (q *mockTaskQueue) RecordResourceUsage(_ context.Context, taskID, workerID string, _ *ResourceUsage) error {
+	_, err := q.owned(taskID, workerID)
+	return err
+}
+
+func (q *mockTaskQueue) RecordPriorResultSuccess(_ context.Context, taskID, workerID string) error {
+	t, err := q.owned(taskID, workerID)
+	if err != nil {
+		return err
 	}
 	t.Status = StatusSuccess
 	t.FoundPriorResult = true
@@ -479,4 +502,42 @@ func TestResolveFilesToLocalize(t *testing.T) {
 		_, err := resolveFilesToLocalize(ctx, tc, &Task{FilesToLocalizeManifest: "gs://b/m.json"})
 		require.ErrorContains(t, err, "parsing manifest")
 	})
+}
+
+// While the task runs, task recovery takes it back (the worker was marked
+// zombie) and another worker claims it and finishes it. The original worker
+// must drop the task — not fail the loop, and not overwrite the other
+// worker's result.
+func TestWorkerMainLoop_TaskTakenAwayDuringExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		dockerErr   error
+		stolenState string
+		stolenOwner string
+	}{
+		{"reclaimed by another worker", nil, StatusRunning, "worker2"},
+		{"finished by another worker", nil, StatusSuccess, ""},
+		{"finished by another worker, local run failed", fmt.Errorf("container OOM"), StatusSuccess, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &mockTaskQueue{
+				tasks: []*Task{makeTask("t1", "j1", "pool1")},
+				jobs:  map[string]*Job{"j1": makeJob("j1", 1)},
+			}
+			cfg := makeConfig(t, q, newMockTransferClient(), &recordingDockerCommand{})
+			cfg.ExecuteDockerCommand = func(context.Context, string, []string, []string, string, []string, *TaskEventLog) (*ResourceUsage, error) {
+				task := q.taskByID("t1")
+				task.Status = tc.stolenState
+				task.OwningWorkerID = tc.stolenOwner
+				return &ResourceUsage{}, tc.dockerErr
+			}
+
+			err := workerMainLoop(context.Background(), cfg)
+
+			require.NoError(t, err)
+			require.Empty(t, q.failedTasks)
+			require.Equal(t, tc.stolenState, q.taskByID("t1").Status)
+			require.Equal(t, tc.stolenOwner, q.taskByID("t1").OwningWorkerID)
+		})
+	}
 }

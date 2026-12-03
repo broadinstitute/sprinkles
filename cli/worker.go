@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,6 +31,12 @@ import (
 )
 
 const heartbeatPeriod = 1 * time.Minute
+
+// HeartbeatTTL is how far ahead of now each heartbeat pushes
+// heartbeat_expiry. It is a multiple of heartbeatPeriod so a late tick or a
+// slow/failed Firestore write doesn't make a live worker look expired — task
+// recovery would otherwise mark it zombie and reset its tasks out from under it.
+const HeartbeatTTL = 3 * heartbeatPeriod
 
 const workerOutTopic = "sprinkles-events"
 const workerInTopic = "sprinkles-worker-in"
@@ -52,7 +59,46 @@ type WorkerRecord struct {
 	HeartbeatExpiry time.Time `firestore:"heartbeat_expiry"`
 }
 
-func runHeartbeat(ctx context.Context, doc *firestore.DocumentRef) {
+// errWorkerEvicted is returned by mainLoop when the worker stopped because its
+// record is no longer "started" (see heartbeatOnce).
+var errWorkerEvicted = errors.New("worker record is no longer started (marked zombie by task recovery?); stopping")
+
+// heartbeatOnce extends the worker's heartbeat_expiry, but only if its record
+// still has status "started". It returns alive=false, without writing, if the
+// status is anything else. The usual cause is task recovery marking the worker
+// "zombie" after missed heartbeats; by then the monitor has reset (or is
+// resetting) the worker's tasks to pending, so the worker must stop rather
+// than carry on and race other workers for those tasks. This runs as a
+// transaction, and the monitor's MarkZombie checks the expiry in a
+// transaction too, so either the heartbeat lands first (and the worker isn't
+// marked) or the mark lands first (and the worker learns of it here).
+func heartbeatOnce(ctx context.Context, fsClient *firestore.Client, doc *firestore.DocumentRef) (alive bool, err error) {
+	err = fsClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		alive = false // reset on transaction retry
+		snap, err := tx.Get(doc)
+		if err != nil {
+			return err
+		}
+		var w WorkerRecord
+		if err := snap.DataTo(&w); err != nil {
+			return err
+		}
+		if w.Status != "started" {
+			log.Printf("heartbeat: worker status is %q, not \"started\"", w.Status)
+			return nil
+		}
+		alive = true
+		return tx.Update(doc, []firestore.Update{
+			{Path: "heartbeat_expiry", Value: time.Now().Add(HeartbeatTTL)},
+		})
+	})
+	return alive, err
+}
+
+// runHeartbeat calls heartbeatOnce every heartbeatPeriod until ctx is done.
+// If the worker's record is no longer "started" it calls onEvicted and stops.
+// A failed write is only logged: HeartbeatTTL leaves room for a few misses.
+func runHeartbeat(ctx context.Context, fsClient *firestore.Client, doc *firestore.DocumentRef, onEvicted func()) {
 	ticker := time.NewTicker(heartbeatPeriod)
 	defer ticker.Stop()
 	for {
@@ -60,14 +106,17 @@ func runHeartbeat(ctx context.Context, doc *firestore.DocumentRef) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, err := doc.Update(ctx, []firestore.Update{
-				{Path: "heartbeat_expiry", Value: time.Now().Add(heartbeatPeriod)},
-			})
+			alive, err := heartbeatOnce(ctx, fsClient, doc)
 			if err != nil {
 				log.Printf("heartbeat update failed: %v", err)
-			} else {
-				log.Printf("heartbeat updated")
+				continue
 			}
+			if !alive {
+				log.Printf("heartbeat: %v", errWorkerEvicted)
+				onEvicted()
+				return
+			}
+			log.Printf("heartbeat updated")
 		}
 	}
 }
@@ -131,7 +180,12 @@ func runWorker(c *cli.Context) error {
 
 	// Main poll loop
 	if err := ws.mainLoop(ctx, resources); err != nil {
-		panic(fmt.Sprintf("Internal error in mainLoop: %v", err))
+		if !errors.Is(err, errWorkerEvicted) {
+			panic(fmt.Sprintf("Internal error in mainLoop: %v", err))
+		}
+		// Exit 0: the monitor has already accounted for this worker (marked
+		// it zombie, reset its tasks, recorded an incident).
+		log.Printf("Worker %s: %v", workerID, err)
 	}
 
 	log.Printf("Shutting down worker %s", workerID)
@@ -347,43 +401,44 @@ type loopState struct {
 	curResources *Resources
 }
 
-func (ls *loopState) waitForCompletion(ctx context.Context, queue TaskQueue) error {
+func (ls *loopState) waitForCompletion(ctx context.Context, queue TaskQueue, workerID string) error {
 	log.Printf("waitForCompletion...")
 	select {
 	case c := <-ls.completions:
 		log.Printf("%s: Received completion in looper", c.taskID)
 		ls.curResources = ls.curResources.Add(c.resources)
 		ls.runningCount--
-		if errors.Is(c.err, ErrTaskKilled) {
+		var exitErr *exec.ExitError
+		var err error
+		switch {
+		case errors.Is(c.err, ErrTaskNotOwned):
+			// A write during execution found the task had been taken back
+			// (see TaskQueue); there's nothing more to record.
+			log.Printf("%s: dropping task: %v", c.taskID, c.err)
+			return nil
+		case errors.Is(c.err, ErrTaskKilled):
 			log.Printf("%s: task killed", c.taskID)
-			if err := queue.RecordKilled(ctx, c.taskID, false); err != nil {
-				log.Printf("recording task %s as killed: %v", c.taskID, err)
-				return err
-			}
-		} else if errors.Is(c.err, ErrPriorResultFound) {
+			err = queue.RecordKilled(ctx, c.taskID, workerID)
+		case errors.Is(c.err, ErrPriorResultFound):
 			log.Printf("%s: task not run, found prior successful result", c.taskID)
-			if err := queue.RecordPriorResultSuccess(ctx, c.taskID); err != nil {
-				log.Printf("recording task %s as success from prior result: %v", c.taskID, err)
-				return err
-			}
-		} else if c.err != nil {
+			err = queue.RecordPriorResultSuccess(ctx, c.taskID, workerID)
+		case errors.As(c.err, &exitErr):
 			log.Printf("task %s failed: %v", c.taskID, c.err)
-			var exitErr *exec.ExitError
-			if errors.As(c.err, &exitErr) {
-				if err := queue.RecordError(ctx, c.taskID, exitErr.ExitCode()); err != nil {
-					log.Printf("recording task %s error (exit %d): %v", c.taskID, exitErr.ExitCode(), err)
-					return err
-				}
-			} else if err := queue.RecordFailed(ctx, c.taskID, c.err.Error(), StatusClaimed); err != nil {
-				log.Printf("recording task %s as failed: %v", c.taskID, err)
-				return err
-			}
-		} else {
+			err = queue.RecordError(ctx, c.taskID, workerID, exitErr.ExitCode())
+		case c.err != nil:
+			log.Printf("task %s failed: %v", c.taskID, c.err)
+			err = queue.RecordFailed(ctx, c.taskID, workerID, c.err.Error())
+		default:
 			log.Printf("%s: task was successful", c.taskID)
-			if err := queue.UpdateState(ctx, c.taskID, StatusWriting, StatusSuccess); err != nil {
-				log.Printf("recording task %s as success: %v", c.taskID, err)
-				return err
-			}
+			err = queue.UpdateState(ctx, c.taskID, workerID, StatusWriting, StatusSuccess)
+		}
+		if errors.Is(err, ErrTaskNotOwned) {
+			log.Printf("%s: not recording final state: %v", c.taskID, err)
+			return nil
+		}
+		if err != nil {
+			log.Printf("recording final state of task %s: %v", c.taskID, err)
+			return err
 		}
 		return nil
 	case <-ctx.Done():
@@ -391,10 +446,10 @@ func (ls *loopState) waitForCompletion(ctx context.Context, queue TaskQueue) err
 	}
 }
 
-func (ls *loopState) drainCompletions(ctx context.Context, queue TaskQueue) error {
+func (ls *loopState) drainCompletions(ctx context.Context, queue TaskQueue, workerID string) error {
 	log.Printf("Draining completions...")
 	for len(ls.completions) > 0 {
-		if err := ls.waitForCompletion(ctx, queue); err != nil {
+		if err := ls.waitForCompletion(ctx, queue, workerID); err != nil {
 			return err
 		}
 	}
@@ -419,7 +474,11 @@ func failAllTasksForJob(ctx context.Context, queue TaskQueue, job *Job, workerID
 		if task == nil {
 			break
 		}
-		if err := queue.RecordFailed(ctx, task.TaskID, "Task requires more resources than allowed by worker pool", StatusClaimed); err != nil {
+		if err := queue.RecordFailed(ctx, task.TaskID, workerID, "Task requires more resources than allowed by worker pool"); err != nil {
+			if errors.Is(err, ErrTaskNotOwned) {
+				log.Printf("not failing task %s: %v", task.TaskID, err)
+				continue
+			}
 			return fmt.Errorf("recording task %s as failed: %w", task.TaskID, err)
 		}
 	}
@@ -459,7 +518,7 @@ func executeTaskBody(ctx context.Context, cfg *WorkerLoopConfig, t *Task) error 
 	}
 
 	defer cfg.Registry.unregister(t.TaskID)
-	if err := cfg.Queue.UpdateState(ctx, t.TaskID, StatusClaimed, StatusRunning); err != nil {
+	if err := cfg.Queue.UpdateState(ctx, t.TaskID, cfg.WorkerID, StatusClaimed, StatusRunning); err != nil {
 		tel.Close()
 		return fmt.Errorf("marking task %s running: %w", t.TaskID, err)
 	}
@@ -471,14 +530,14 @@ func executeTaskBody(ctx context.Context, cfg *WorkerLoopConfig, t *Task) error 
 	log.Printf("Task %s: Docker exec completed with err = %s", t.TaskID, dockerExecErr)
 	killed := cfg.Registry.wasKilled(t.TaskID)
 	if ru != nil {
-		if err := cfg.Queue.RecordResourceUsage(ctx, t.TaskID, ru); err != nil {
+		if err := cfg.Queue.RecordResourceUsage(ctx, t.TaskID, cfg.WorkerID, ru); err != nil {
 			log.Printf("recording resource usage for task %s: %v", t.TaskID, err)
 		}
 	}
 	flushErr := tel.Flush()
 	var uploadResultsErr error
 	if !killed {
-		if err := cfg.Queue.UpdateState(ctx, t.TaskID, StatusRunning, StatusWriting); err != nil {
+		if err := cfg.Queue.UpdateState(ctx, t.TaskID, cfg.WorkerID, StatusRunning, StatusWriting); err != nil {
 			tel.Close()
 			return fmt.Errorf("marking task %s writing: %w", t.TaskID, err)
 		}
@@ -524,7 +583,7 @@ func processJob(ctx context.Context, cfg *WorkerLoopConfig, ls *loopState, job *
 
 	for {
 		// process any completions which have arrived, which will release resources
-		if err := ls.drainCompletions(ctx, cfg.Queue); err != nil {
+		if err := ls.drainCompletions(ctx, cfg.Queue, cfg.WorkerID); err != nil {
 			return err
 		}
 
@@ -532,7 +591,7 @@ func processJob(ctx context.Context, cfg *WorkerLoopConfig, ls *loopState, job *
 		remaining := ls.curResources.Sub(jobResources)
 		if !remaining.IsValid() {
 			log.Printf("Insufficent resources to start a new task from job %s, waiting for a running task to complete", job.JobID)
-			if err := ls.waitForCompletion(ctx, cfg.Queue); err != nil {
+			if err := ls.waitForCompletion(ctx, cfg.Queue, cfg.WorkerID); err != nil {
 				return err
 			}
 			continue
@@ -560,7 +619,7 @@ func processJob(ctx context.Context, cfg *WorkerLoopConfig, ls *loopState, job *
 	// make sure all of our tasks in flight are completed before we exit this (and potentially move onto a new job)
 	log.Printf("No more tasks for job %s. Waiting for running tasks to complete...", job.JobID)
 	for ls.runningCount > 0 {
-		if err := ls.waitForCompletion(ctx, cfg.Queue); err != nil {
+		if err := ls.waitForCompletion(ctx, cfg.Queue, cfg.WorkerID); err != nil {
 			return err
 		}
 	}
@@ -613,7 +672,22 @@ func (ws *workerState) mainLoop(ctx context.Context, resources *Resources) error
 		execFn = executeCommandDirect
 	}
 	queue := NewFirestoreTaskQueue(ws.fsClient, ws.publisher)
-	return workerMainLoop(ctx, &WorkerLoopConfig{
+
+	// If the heartbeat finds this worker evicted, cancel everything: stop
+	// claiming, and kill in-flight tasks (the monitor has handed them back to
+	// pending, so they'll run elsewhere). Their final state writes fail on the
+	// cancelled context rather than overwriting whatever the task is now.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-ws.evicted:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	err := workerMainLoop(ctx, &WorkerLoopConfig{
 		WorkpoolID:            ws.workpoolID,
 		WorkerID:              ws.workerID,
 		Queue:                 queue,
@@ -628,6 +702,10 @@ func (ws *workerState) mainLoop(ctx context.Context, resources *Resources) error
 		LingerTime:            ws.lingerTime,
 		StartStreamingAtStart: ws.streamLogs,
 	})
+	if ws.wasEvicted() {
+		return errWorkerEvicted
+	}
+	return err
 }
 
 // executeCommandDirect runs a command directly without Docker.
@@ -721,6 +799,9 @@ func RunWorker(ctx context.Context, cfg WorkerRunConfig) error {
 	mainLoopErr := ws.mainLoop(ctx, resources)
 	ws.shutdown()
 
+	if errors.Is(mainLoopErr, errWorkerEvicted) {
+		return mainLoopErr
+	}
 	if mainLoopErr != nil && ctx.Err() == nil {
 		return fmt.Errorf("worker main loop: %w", mainLoopErr)
 	}
@@ -963,6 +1044,10 @@ type workerState struct {
 	lingerTime     time.Duration
 	streamLogs     bool
 	noDocker       bool
+	// evicted is closed by the heartbeat when the worker's record is no
+	// longer "started"; mainLoop then cancels everything and returns
+	// errWorkerEvicted.
+	evicted chan struct{}
 }
 
 func (ws *workerState) cleanup() {
@@ -1043,7 +1128,7 @@ func startWorker(ctx context.Context, project, db, workerID, workpoolID, batchID
 		InstanceName:    instanceName,
 		Status:          "started",
 		Expiry:          now.Add(7 * 24 * time.Hour),
-		HeartbeatExpiry: now.Add(heartbeatPeriod),
+		HeartbeatExpiry: now.Add(HeartbeatTTL),
 	})
 	if err != nil {
 		psClient.Close()
@@ -1082,7 +1167,9 @@ func startWorker(ctx context.Context, project, db, workerID, workpoolID, batchID
 
 	registry := &taskRegistry{entries: make(map[string]*registeredTask)}
 
-	go runHeartbeat(ctx, workerDoc)
+	evicted := make(chan struct{})
+	var evictOnce sync.Once
+	go runHeartbeat(ctx, fsClient, workerDoc, func() { evictOnce.Do(func() { close(evicted) }) })
 
 	go func() {
 		recvErr := psClient.Subscriber(subName).Receive(ctx, func(ctx context.Context, msg *pubsub.Message) {
@@ -1140,7 +1227,19 @@ func startWorker(ctx context.Context, project, db, workerID, workpoolID, batchID
 		lingerTime:     lingerTime,
 		streamLogs:     streamLogs,
 		noDocker:       noDocker,
+		evicted:        evicted,
 	}, nil
+}
+
+// wasEvicted reports whether the heartbeat found the worker's record no longer
+// "started" (see heartbeatOnce).
+func (ws *workerState) wasEvicted() bool {
+	select {
+	case <-ws.evicted:
+		return true
+	default:
+		return false
+	}
 }
 
 func (ws *workerState) shutdown() {
@@ -1148,23 +1247,28 @@ func (ws *workerState) shutdown() {
 	ctx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 
-	shutdownNow := time.Now()
-	_, err := ws.workerDoc.Update(ctx, []firestore.Update{
-		{Path: "expiry", Value: shutdownNow},
-		{Path: "heartbeat_expiry", Value: shutdownNow},
-		{Path: "status", Value: "stopped"},
-	})
-	if err != nil {
-		log.Printf("Failed to update worker record on shutdown: %v", err)
-	}
+	// An evicted worker's record is already "zombie" and the monitor has
+	// already published worker_stopped for it; don't overwrite that with a
+	// clean shutdown. Still clean up the subscription below.
+	if !ws.wasEvicted() {
+		shutdownNow := time.Now()
+		_, err := ws.workerDoc.Update(ctx, []firestore.Update{
+			{Path: "expiry", Value: shutdownNow},
+			{Path: "heartbeat_expiry", Value: shutdownNow},
+			{Path: "status", Value: "stopped"},
+		})
+		if err != nil {
+			log.Printf("Failed to update worker record on shutdown: %v", err)
+		}
 
-	if err := ws.publisher.PublishWorkerEvent(ctx, WorkerEvent{
-		Type:              "worker_stopped",
-		WorkerID:          ws.workerID,
-		WorkpoolID:        ws.workpoolID,
-		CleanlyTerminated: true,
-	}); err != nil {
-		log.Printf("Failed to publish worker_stopped: %v", err)
+		if err := ws.publisher.PublishWorkerEvent(ctx, WorkerEvent{
+			Type:              "worker_stopped",
+			WorkerID:          ws.workerID,
+			WorkpoolID:        ws.workpoolID,
+			CleanlyTerminated: true,
+		}); err != nil {
+			log.Printf("Failed to publish worker_stopped: %v", err)
+		}
 	}
 
 	subResourceName := fmt.Sprintf("projects/%s/subscriptions/%s", ws.project, ws.subName)

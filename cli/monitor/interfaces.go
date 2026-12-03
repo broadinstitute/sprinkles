@@ -320,8 +320,14 @@ type WorkerStore interface {
 	ListAllForWorkpool(ctx context.Context, workpoolID string) ([]*Worker, error)
 	// MarkZombie sets the worker's status to "zombie" — used by task recovery
 	// when a worker's heartbeat expires without a clean shutdown, so it can
-	// be distinguished from a worker that stopped cleanly.
-	MarkZombie(ctx context.Context, workerID string) error
+	// be distinguished from a worker that stopped cleanly. It is conditional:
+	// the worker is only marked if it is still "started" with a heartbeat
+	// expiry before now, so a worker that heartbeated after ListExpired is
+	// left alone. Returns whether the worker was marked. The worker's own
+	// heartbeat checks its status the same way, so exactly one side wins: the
+	// worker stays alive, or it is marked zombie and exits at its next
+	// heartbeat.
+	MarkZombie(ctx context.Context, workerID string, now time.Time) (bool, error)
 }
 
 // TaskStore reads and updates Task documents.
@@ -331,9 +337,12 @@ type TaskStore interface {
 	// CountPending returns the number of pending tasks for a workpool.
 	CountPending(ctx context.Context, workpoolID string) (int, error)
 	// ResetToPending sets the task to pending, clears OwningWorkerID, and
-	// publishes a task_state_update event. jobID and oldStatus must match the
-	// task's current values so the event is accurate.
-	ResetToPending(ctx context.Context, taskID, jobID string, oldStatus TaskStatus) error
+	// publishes a task_state_update event — but only if the task is still in
+	// oldStatus and owned by workerID. If either has changed since the task
+	// was listed (e.g. the worker finished it, or another worker claimed it),
+	// the task is left alone and false is returned; resetting it anyway could
+	// resurrect a completed task.
+	ResetToPending(ctx context.Context, taskID, jobID, workerID string, oldStatus TaskStatus) (bool, error)
 	// CountByJob returns a map from task status string to count for the given job.
 	CountByJob(ctx context.Context, jobID string) (map[string]int, error)
 	// CountByWorkpool returns a map from task status string to count for the given workpool.

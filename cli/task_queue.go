@@ -2,6 +2,7 @@ package sprinkles
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -287,22 +288,33 @@ type TaskQueue interface {
 	ListTasksForJob(ctx context.Context, jobID string) ([]*Task, error)
 	GetWorkPool(ctx context.Context, workpoolID string) (*WorkPool, error)
 	ClaimTask(ctx context.Context, jobID string, workerID string) (*Task, error)
-	UpdateState(ctx context.Context, taskID string, oldState string, newState string) error
-	RecordError(ctx context.Context, taskID string, exitCode int) error
-	RecordFailed(ctx context.Context, taskID string, failureReason string, oldState string) error
-	// RecordKilled marks a task as killed. If onlyIfPending is true, the update
-	// is skipped (with an error) if the task is no longer in StatusPending — this
-	// handles the race where a task is claimed between the CLI's query and kill.
-	// Pass onlyIfPending=false from the worker, where the task is known to be active.
-	RecordKilled(ctx context.Context, taskID string, onlyIfPending bool) error
+	// The methods below that take a workerID are the worker's writes to a task
+	// it claimed. Each one only applies if the task's owning_worker_id is
+	// still workerID, and returns ErrTaskNotOwned otherwise. A task stops
+	// being owned when task recovery resets it to pending (the worker was
+	// marked zombie) and possibly another worker has claimed it since; the
+	// worker must then drop the task rather than overwrite its state.
+	UpdateState(ctx context.Context, taskID, workerID string, oldState string, newState string) error
+	RecordError(ctx context.Context, taskID, workerID string, exitCode int) error
+	RecordFailed(ctx context.Context, taskID, workerID string, failureReason string) error
+	// RecordKilled marks a task as killed. With workerID == "" (the kill CLI)
+	// the task must still be pending — this handles the race where a task is
+	// claimed between the CLI's query and the kill — and an error is returned
+	// otherwise. With a workerID (the worker) the task must still be owned by
+	// that worker, or ErrTaskNotOwned is returned.
+	RecordKilled(ctx context.Context, taskID, workerID string) error
 	// RecordResourceUsage persists a ResourceUsage summary. Best-effort: callers
 	// should log but not fail on error.
-	RecordResourceUsage(ctx context.Context, taskID string, ru *ResourceUsage) error
+	RecordResourceUsage(ctx context.Context, taskID, workerID string, ru *ResourceUsage) error
 	// RecordPriorResultSuccess moves a claimed task directly to success and
 	// sets FoundPriorResult, for a task whose task_summary.json already
 	// reports exit_code 0.
-	RecordPriorResultSuccess(ctx context.Context, taskID string) error
+	RecordPriorResultSuccess(ctx context.Context, taskID, workerID string) error
 }
+
+// ErrTaskNotOwned is returned by the worker's task writes when the task is no
+// longer owned by that worker (see TaskQueue).
+var ErrTaskNotOwned = errors.New("task is no longer owned by this worker")
 
 type FirestoreTaskQueue struct {
 	fs        *firestore.Client
@@ -455,11 +467,11 @@ func (q *FirestoreTaskQueue) ClaimTask(ctx context.Context, jobID string, worker
 	}
 }
 
-// UpdateState transitions a task to newState. It clears owning_worker_id when
-// moving out of an active state (i.e. when newState is not claimed/running/writing).
-func (q *FirestoreTaskQueue) UpdateState(ctx context.Context, taskID string, oldState string, newState string) error {
-	var jobID string
-	err := q.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+// updateTaskIf applies updates to a task in a transaction, but only if check
+// accepts the task's current state. It returns the task's status before the
+// update and its job ID (for the task_state_update event).
+func (q *FirestoreTaskQueue) updateTaskIf(ctx context.Context, taskID string, check func(t *Task) error, updates []firestore.Update) (oldState, jobID string, err error) {
+	err = q.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		doc, err := tx.Get(q.taskDoc(taskID))
 		if err != nil {
 			return err
@@ -468,13 +480,37 @@ func (q *FirestoreTaskQueue) UpdateState(ctx context.Context, taskID string, old
 		if err := doc.DataTo(&t); err != nil {
 			return err
 		}
-		jobID = t.JobID
-		updates := []firestore.Update{{Path: "status", Value: newState}, {Path: "last_updated", Value: time.Now()}}
-		if !IsActiveStatus(newState) {
-			updates = append(updates, firestore.Update{Path: "owning_worker_id", Value: ""})
+		if err := check(&t); err != nil {
+			return err
 		}
+		oldState, jobID = t.Status, t.JobID
 		return tx.Update(q.taskDoc(taskID), updates)
 	})
+	return oldState, jobID, err
+}
+
+// ownedBy returns a check for updateTaskIf that requires the task to still be
+// owned by workerID. Every transition out of an active state clears the owner
+// and ClaimTask sets a new one, so "still owned by me" means the task is still
+// active and still this worker's.
+func ownedBy(workerID string) func(t *Task) error {
+	return func(t *Task) error {
+		if t.OwningWorkerID != workerID {
+			return fmt.Errorf("task %s (status=%s, owner=%q, expected %q): %w", t.TaskID, t.Status, t.OwningWorkerID, workerID, ErrTaskNotOwned)
+		}
+		return nil
+	}
+}
+
+// UpdateState transitions a task the worker owns to newState. It clears
+// owning_worker_id when moving out of an active state (i.e. when newState is
+// not claimed/running/writing).
+func (q *FirestoreTaskQueue) UpdateState(ctx context.Context, taskID, workerID string, oldState string, newState string) error {
+	updates := []firestore.Update{{Path: "status", Value: newState}, {Path: "last_updated", Value: time.Now()}}
+	if !IsActiveStatus(newState) {
+		updates = append(updates, firestore.Update{Path: "owning_worker_id", Value: ""})
+	}
+	_, jobID, err := q.updateTaskIf(ctx, taskID, ownedBy(workerID), updates)
 	if err != nil {
 		return err
 	}
@@ -483,55 +519,35 @@ func (q *FirestoreTaskQueue) UpdateState(ctx context.Context, taskID string, old
 
 // RecordError marks a task as completed with a non-zero exit code. The process
 // ran to completion but reported failure via its exit code.
-func (q *FirestoreTaskQueue) RecordError(ctx context.Context, taskID string, exitCode int) error {
-	var jobID string
-	err := q.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		doc, err := tx.Get(q.taskDoc(taskID))
-		if err != nil {
-			return err
-		}
-		var t Task
-		if err := doc.DataTo(&t); err != nil {
-			return err
-		}
-		jobID = t.JobID
-		return tx.Update(q.taskDoc(taskID), []firestore.Update{
-			{Path: "status", Value: StatusError},
-			{Path: "exit_code", Value: exitCode},
-			{Path: "owning_worker_id", Value: ""},
-			{Path: "last_updated", Value: time.Now()},
-		})
+func (q *FirestoreTaskQueue) RecordError(ctx context.Context, taskID, workerID string, exitCode int) error {
+	oldState, jobID, err := q.updateTaskIf(ctx, taskID, ownedBy(workerID), []firestore.Update{
+		{Path: "status", Value: StatusError},
+		{Path: "exit_code", Value: exitCode},
+		{Path: "owning_worker_id", Value: ""},
+		{Path: "last_updated", Value: time.Now()},
 	})
 	if err != nil {
 		return err
 	}
-	return q.publisher.PublishTaskStateUpdate(ctx, taskID, jobID, StatusWriting, StatusError)
+	return q.publisher.PublishTaskStateUpdate(ctx, taskID, jobID, oldState, StatusError)
 }
 
-// RecordKilled marks a task as killed. If onlyIfPending is true the update is
-// skipped with an error if the task is no longer StatusPending (handles the
-// race where a task is claimed between the CLI's query and the kill call).
-func (q *FirestoreTaskQueue) RecordKilled(ctx context.Context, taskID string, onlyIfPending bool) error {
-	var oldState, jobID string
-	err := q.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		doc, err := tx.Get(q.taskDoc(taskID))
-		if err != nil {
-			return err
+// RecordKilled marks a task as killed. See TaskQueue for the meaning of
+// workerID == "".
+func (q *FirestoreTaskQueue) RecordKilled(ctx context.Context, taskID, workerID string) error {
+	check := ownedBy(workerID)
+	if workerID == "" {
+		check = func(t *Task) error {
+			if t.Status != StatusPending {
+				return fmt.Errorf("task %s is no longer pending (status=%s); skipping kill", taskID, t.Status)
+			}
+			return nil
 		}
-		var t Task
-		if err := doc.DataTo(&t); err != nil {
-			return err
-		}
-		if onlyIfPending && t.Status != StatusPending {
-			return fmt.Errorf("task %s is no longer pending (status=%s); skipping kill", taskID, t.Status)
-		}
-		oldState = t.Status
-		jobID = t.JobID
-		return tx.Update(q.taskDoc(taskID), []firestore.Update{
-			{Path: "status", Value: StatusKilled},
-			{Path: "owning_worker_id", Value: ""},
-			{Path: "last_updated", Value: time.Now()},
-		})
+	}
+	oldState, jobID, err := q.updateTaskIf(ctx, taskID, check, []firestore.Update{
+		{Path: "status", Value: StatusKilled},
+		{Path: "owning_worker_id", Value: ""},
+		{Path: "last_updated", Value: time.Now()},
 	})
 	if err != nil {
 		return err
@@ -541,8 +557,8 @@ func (q *FirestoreTaskQueue) RecordKilled(ctx context.Context, taskID string, on
 
 // RecordResourceUsage persists a ResourceUsage summary for the given task.
 // It is best-effort: callers should log but not fail on error.
-func (q *FirestoreTaskQueue) RecordResourceUsage(ctx context.Context, taskID string, ru *ResourceUsage) error {
-	_, err := q.taskDoc(taskID).Update(ctx, []firestore.Update{
+func (q *FirestoreTaskQueue) RecordResourceUsage(ctx context.Context, taskID, workerID string, ru *ResourceUsage) error {
+	_, _, err := q.updateTaskIf(ctx, taskID, ownedBy(workerID), []firestore.Update{
 		{Path: "resource_usage", Value: ru},
 	})
 	return err
@@ -551,52 +567,27 @@ func (q *FirestoreTaskQueue) RecordResourceUsage(ctx context.Context, taskID str
 // RecordPriorResultSuccess marks a claimed task as successful without having
 // run it, because a previous run's task_summary.json (exit_code 0) was found at
 // its ResultPath.
-func (q *FirestoreTaskQueue) RecordPriorResultSuccess(ctx context.Context, taskID string) error {
-	var jobID string
-	err := q.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		doc, err := tx.Get(q.taskDoc(taskID))
-		if err != nil {
-			return err
-		}
-		var t Task
-		if err := doc.DataTo(&t); err != nil {
-			return err
-		}
-		jobID = t.JobID
-		return tx.Update(q.taskDoc(taskID), []firestore.Update{
-			{Path: "status", Value: StatusSuccess},
-			{Path: "found_prior_result", Value: true},
-			{Path: "owning_worker_id", Value: ""},
-			{Path: "last_updated", Value: time.Now()},
-		})
+func (q *FirestoreTaskQueue) RecordPriorResultSuccess(ctx context.Context, taskID, workerID string) error {
+	oldState, jobID, err := q.updateTaskIf(ctx, taskID, ownedBy(workerID), []firestore.Update{
+		{Path: "status", Value: StatusSuccess},
+		{Path: "found_prior_result", Value: true},
+		{Path: "owning_worker_id", Value: ""},
+		{Path: "last_updated", Value: time.Now()},
 	})
 	if err != nil {
 		return err
 	}
-	return q.publisher.PublishTaskStateUpdate(ctx, taskID, jobID, StatusClaimed, StatusSuccess)
+	return q.publisher.PublishTaskStateUpdate(ctx, taskID, jobID, oldState, StatusSuccess)
 }
 
 // RecordFailed marks a task as failed due to an infrastructure or system error.
-// The task did not run to completion. oldState must be the task's current status
-// (claimed, running, or writing). failureReason describes what went wrong.
-func (q *FirestoreTaskQueue) RecordFailed(ctx context.Context, taskID string, failureReason string, oldState string) error {
-	var jobID string
-	err := q.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		doc, err := tx.Get(q.taskDoc(taskID))
-		if err != nil {
-			return err
-		}
-		var t Task
-		if err := doc.DataTo(&t); err != nil {
-			return err
-		}
-		jobID = t.JobID
-		return tx.Update(q.taskDoc(taskID), []firestore.Update{
-			{Path: "status", Value: StatusFailed},
-			{Path: "owning_worker_id", Value: ""},
-			{Path: "failure_reason", Value: failureReason},
-			{Path: "last_updated", Value: time.Now()},
-		})
+// The task did not run to completion. failureReason describes what went wrong.
+func (q *FirestoreTaskQueue) RecordFailed(ctx context.Context, taskID, workerID string, failureReason string) error {
+	oldState, jobID, err := q.updateTaskIf(ctx, taskID, ownedBy(workerID), []firestore.Update{
+		{Path: "status", Value: StatusFailed},
+		{Path: "owning_worker_id", Value: ""},
+		{Path: "failure_reason", Value: failureReason},
+		{Path: "last_updated", Value: time.Now()},
 	})
 	if err != nil {
 		return err
