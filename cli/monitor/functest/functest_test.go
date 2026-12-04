@@ -3,6 +3,7 @@ package functest_test
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -446,6 +447,37 @@ func TestAdapterRoundTrips(t *testing.T) {
 		}
 		if counts["running"] != 1 {
 			t.Errorf("CountByJob running: want 1, got %d", counts["running"])
+		}
+	})
+
+	t.Run("TaskStore_CountsByStatus", func(t *testing.T) {
+		tasks := monitor.NewFirestoreTaskStore(fs, nil)
+		poolID, otherPool := "pool-"+randomID(), "pool-"+randomID()
+		jobID := "job-" + randomID()
+		want := map[string]int{"pending": 3, "claimed": 1, "running": 2, "writing": 1, "success": 4, "error": 1, "failed": 2, "killed": 1}
+		for status, n := range want {
+			for i := 0; i < n; i++ {
+				writeTask(t, ctx, fs, &fsTaskDoc{TaskID: "task-" + randomID(), JobID: jobID, WorkpoolID: poolID, Status: status})
+			}
+		}
+		// Neighbours that must not be counted.
+		writeTask(t, ctx, fs, &fsTaskDoc{TaskID: "task-" + randomID(), JobID: "other-job", WorkpoolID: otherPool, Status: "pending"})
+
+		byWorkpool, err := tasks.CountByWorkpool(ctx, poolID)
+		if err != nil {
+			t.Fatalf("CountByWorkpool: %v", err)
+		}
+		byJob, err := tasks.CountByJob(ctx, jobID)
+		if err != nil {
+			t.Fatalf("CountByJob: %v", err)
+		}
+		for name, got := range map[string]map[string]int{"CountByWorkpool": byWorkpool, "CountByJob": byJob} {
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: want %v, got %v", name, want, got)
+			}
+		}
+		if empty, err := tasks.CountByWorkpool(ctx, "no-such-pool"); err != nil || len(empty) != 0 {
+			t.Errorf("CountByWorkpool(empty pool): want (empty, nil), got (%v, %v)", empty, err)
 		}
 	})
 

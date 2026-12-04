@@ -89,6 +89,31 @@ func TestFirestoreCallStats_QueryCountsCallAndDocuments(t *testing.T) {
 	assert.Equal(t, FirestoreCallCount{k, 1, 2}, countsByKey(s)[k])
 }
 
+func TestFirestoreCallStats_AggregateBilledPerThousandEntries(t *testing.T) {
+	s := NewFirestoreCallStats()
+	req := &firestorepb.RunAggregationQueryRequest{QueryType: &firestorepb.RunAggregationQueryRequest_StructuredAggregationQuery{
+		StructuredAggregationQuery: &firestorepb.StructuredAggregationQuery{
+			QueryType: &firestorepb.StructuredAggregationQuery_StructuredQuery{
+				StructuredQuery: &firestorepb.StructuredQuery{From: []*firestorepb.StructuredQuery_CollectionSelector{{CollectionId: "Tasks"}}},
+			},
+		},
+	}}
+	result := func(n int64) proto.Message {
+		return &firestorepb.RunAggregationQueryResponse{Result: &firestorepb.AggregationResult{
+			AggregateFields: map[string]*firestorepb.Value{"c": {ValueType: &firestorepb.Value_IntegerValue{IntegerValue: n}}},
+		}}
+	}
+	newResp := func() proto.Message { return &firestorepb.RunAggregationQueryResponse{} }
+	k := FirestoreCallKey{"p", "Tasks", FirestoreOpAggregate}
+
+	// 0 entries and 1000 entries each bill one read; 1001 bills two.
+	for _, tc := range []struct{ n, wantDocs int64 }{{0, 1}, {1000, 1}, {1001, 2}, {100_000, 100}} {
+		s = NewFirestoreCallStats()
+		runStream(t, s, "p", req, []proto.Message{result(tc.n)}, newResp)
+		assert.Equal(t, FirestoreCallCount{k, 1, tc.wantDocs}, countsByKey(s)[k], "count=%d", tc.n)
+	}
+}
+
 func TestFirestoreCallStats_BatchGetCountsMissingAsRead(t *testing.T) {
 	s := NewFirestoreCallStats()
 	req := &firestorepb.BatchGetDocumentsRequest{Documents: []string{docBase + "WorkPool/wp1"}}

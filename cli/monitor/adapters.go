@@ -2,10 +2,13 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"cloud.google.com/go/firestore/apiv1/firestorepb"
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -754,50 +757,68 @@ func isActiveTaskStatus(s TaskStatus) bool {
 	return false
 }
 
-func (s *FirestoreTaskStore) CountByJob(ctx context.Context, jobID string) (map[string]int, error) {
-	iter := s.fs.Collection(taskCollection).
-		Where("job_id", "==", jobID).
-		Documents(ctx)
+// allTaskStatuses is every status a Task document can have (see
+// docs/design/datamodel.md). The count methods query each one, so a status
+// missing here would be invisible to them.
+var allTaskStatuses = []string{
+	"pending", "claimed", "running", "writing", // non-terminal
+	"success", "error", "failed", "killed", // terminal
+}
 
-	counts := make(map[string]int)
-	for {
-		snap, err := iter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		var f firestoreTask
-		if err := snap.DataTo(&f); err != nil {
-			return nil, err
-		}
-		counts[f.Status]++
-	}
-	return counts, nil
+func (s *FirestoreTaskStore) CountByJob(ctx context.Context, jobID string) (map[string]int, error) {
+	return s.countByStatus(ctx, s.fs.Collection(taskCollection).Where("job_id", "==", jobID))
 }
 
 func (s *FirestoreTaskStore) CountByWorkpool(ctx context.Context, workpoolID string) (map[string]int, error) {
-	iter := s.fs.Collection(taskCollection).
-		Where("workpool_id", "==", workpoolID).
-		Documents(ctx)
+	return s.countByStatus(ctx, s.fs.Collection(taskCollection).Where("workpool_id", "==", workpoolID))
+}
 
-	counts := make(map[string]int)
-	for {
-		snap, err := iter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		var f firestoreTask
-		if err := snap.DataTo(&f); err != nil {
-			return nil, err
-		}
-		counts[f.Status]++
+// countByStatus returns the number of tasks matching base in each status,
+// omitting statuses with no tasks. It runs one server-side COUNT() aggregation
+// per status, concurrently, rather than reading every task document: Firestore
+// bills an aggregation at one read per 1000 index entries matched, instead of
+// one read per document, which matters for pools with many tasks. Needs the
+// (job_id|workpool_id, status) composite indexes in firestore.indexes.json.
+func (s *FirestoreTaskStore) countByStatus(ctx context.Context, base firestore.Query) (map[string]int, error) {
+	counts := make([]int, len(allTaskStatuses))
+	errs := make([]error, len(allTaskStatuses))
+	var wg sync.WaitGroup
+	for i, status := range allTaskStatuses {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			q := base.Where("status", "==", status)
+			res, err := q.NewAggregationQuery().WithCount("n").Get(ctx)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			counts[i], errs[i] = aggregateCount(res, "n")
+		}()
 	}
-	return counts, nil
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, fmt.Errorf("counting tasks: %w", err)
+	}
+	out := make(map[string]int)
+	for i, status := range allTaskStatuses {
+		if counts[i] > 0 {
+			out[status] = counts[i]
+		}
+	}
+	return out, nil
+}
+
+// aggregateCount extracts the integer value of a COUNT() alias.
+func aggregateCount(res firestore.AggregationResult, alias string) (int, error) {
+	switch v := res[alias].(type) {
+	case *firestorepb.Value:
+		return int(v.GetIntegerValue()), nil
+	case int64:
+		return int(v), nil
+	default:
+		return 0, fmt.Errorf("aggregation result %q has unexpected type %T", alias, v)
+	}
 }
 
 // ----- FirestoreJobSummaryStore -----

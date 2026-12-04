@@ -196,6 +196,21 @@ func collectionOfQuery(q *firestorepb.StructuredQuery) string {
 	return q.From[0].CollectionId
 }
 
+// aggregationBilledReads returns the document reads Firestore bills for one
+// aggregation result: one read per 1000 index entries matched, rounded up,
+// with a minimum of one. The entries matched are the largest integer in the
+// result (a count's value; several aggregations over one query scan the same
+// entries, so they're billed once, not summed).
+func aggregationBilledReads(res *firestorepb.AggregationResult) int64 {
+	var entries int64
+	for _, v := range res.GetAggregateFields() {
+		if n := v.GetIntegerValue(); n > entries {
+			entries = n
+		}
+	}
+	return max(1, (entries+999)/1000)
+}
+
 func (s *FirestoreCallStats) unaryInterceptor(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 	// Count attempts, including failed ones: a failed RPC can still cost.
 	err := invoker(ctx, method, req, reply, cc, opts...)
@@ -299,8 +314,8 @@ func (c *countingStream) RecvMsg(m any) error {
 			c.stats.add(c.label, c.collection, FirestoreOpQuery, 0, 1)
 		}
 	case *firestorepb.RunAggregationQueryResponse:
-		if r.GetResult() != nil {
-			c.stats.add(c.label, c.collection, FirestoreOpAggregate, 0, 1)
+		if res := r.GetResult(); res != nil {
+			c.stats.add(c.label, c.collection, FirestoreOpAggregate, 0, aggregationBilledReads(res))
 		}
 	case *firestorepb.BatchGetDocumentsResponse:
 		// A missing document is still billed as a read.

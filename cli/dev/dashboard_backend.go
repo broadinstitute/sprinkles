@@ -2415,7 +2415,8 @@ type monitorStatusResponse struct {
 
 // monitorFirestoreCall is one bucket of monitor.FirestoreCallCount. Op is one
 // of get, query, aggregate, write, delete, listen, transaction or other.
-// Calls is RPCs; Docs is documents read (billed reads) or written/deleted.
+// Calls is RPCs; Docs is billed document reads (an aggregate bills one read
+// per 1000 index entries counted, minimum one) or documents written/deleted.
 type monitorFirestoreCall struct {
 	Poller     string `json:"poller"`
 	Collection string `json:"collection"`

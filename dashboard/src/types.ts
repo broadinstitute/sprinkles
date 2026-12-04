@@ -222,7 +222,8 @@ export interface MonitorFirestoreCall {
   op: string;
   /** Number of RPCs. */
   calls: number;
-  /** Documents read (billed reads) or written/deleted. */
+  /** Billed document reads (an aggregate bills one read per 1000 entries
+   * counted, min 1) or documents written/deleted. */
   docs: number;
 }
 
