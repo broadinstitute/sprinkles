@@ -57,7 +57,7 @@ func ExtendTaskExpiry(ctx context.Context, fs *firestore.Client, jobID string, n
 			bw.End()
 			return err
 		}
-		j, err := bw.Update(doc.Ref, []firestore.Update{{Path: "expiry", Value: newExpiry}})
+		j, err := bw.Update(doc.Ref, []firestore.Update{{Path: "expiry", Value: newExpiry}, {Path: "last_updated", Value: firestore.ServerTimestamp}})
 		if err != nil {
 			bw.End()
 			return err
@@ -114,7 +114,7 @@ func ResetTasksToPending(ctx context.Context, fs *firestore.Client, publisher *E
 					{Path: "exit_code", Value: 0},
 					{Path: "owning_worker_id", Value: ""},
 					{Path: "found_prior_result", Value: false},
-					{Path: "last_updated", Value: now},
+					{Path: "last_updated", Value: firestore.ServerTimestamp},
 					{Path: "expiry", Value: now.Add(7 * 24 * time.Hour)},
 				}); err != nil {
 					return err

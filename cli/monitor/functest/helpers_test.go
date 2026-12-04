@@ -100,8 +100,8 @@ func (n *noopBatchAPIClient) GetJobStatus(_ context.Context, _ string) (monitor.
 func (n *noopBatchAPIClient) ListRunningVMs(_ context.Context, _, _, _ string, _ []string) (map[string]monitor.VMInfo, error) {
 	return nil, nil
 }
-func (n *noopBatchAPIClient) TerminateVM(_ context.Context, _, _, _ string) error            { return nil }
-func (n *noopBatchAPIClient) TerminateJob(_ context.Context, _ string) error                 { return nil }
+func (n *noopBatchAPIClient) TerminateVM(_ context.Context, _, _, _ string) error { return nil }
+func (n *noopBatchAPIClient) TerminateJob(_ context.Context, _ string) error      { return nil }
 func (n *noopBatchAPIClient) GetBatchDebuggingInfo(_ context.Context, _, _ string) (string, error) {
 	return "", nil
 }
@@ -182,6 +182,8 @@ type fsTaskDoc struct {
 	WorkpoolID     string `firestore:"workpool_id"`
 	Status         string `firestore:"status"`
 	OwningWorkerID string `firestore:"owning_worker_id"`
+	// Left zero when seeding: the tag stamps the server time, as for real tasks.
+	LastUpdated time.Time `firestore:"last_updated,serverTimestamp"`
 }
 
 func writeWorkPool(t *testing.T, ctx context.Context, fs *firestore.Client, doc *fsWorkPoolDoc) {

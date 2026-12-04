@@ -700,7 +700,7 @@ List the tasks belonging to a job, in a thin shape suited to progress/status vie
 **Query parameters**:
 
 - `status` — optional, comma-separated list of task statuses. A single status is pushed into the Firestore query; multiple statuses are filtered client-side.
-- `updated_after` — optional RFC3339 timestamp, filters to tasks whose `last_updated` is after it. Only pushed into the Firestore query when `status` selects at most one value; otherwise applied client-side (a task with a zero `last_updated` is never excluded by this filter).
+- `updated_after` — optional RFC3339 timestamp, filters to tasks whose `last_updated` is after it. Only pushed into the Firestore query when `status` selects at most one value; otherwise applied client-side (a task with a zero `last_updated` is never excluded by this filter; that only covers tasks written before `last_updated` was always set — see the invariant in [datamodel.md](datamodel.md#tasks-last-updated-invariant)).
 
 **Response** `200 OK` — array:
 

@@ -293,6 +293,20 @@ func TestAdapterRoundTrips(t *testing.T) {
 		unowned := newTask("running", "")
 		pending := newTask("pending", "")
 
+		seeded := map[string]time.Time{}
+		for _, id := range []string{ownedByLive, ownedByDead, ownedByMissing, unowned, pending} {
+			snap, err := fs.Collection(monitor.CollectionTasks).Doc(id).Get(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var d fsTaskDoc
+			snap.DataTo(&d)
+			if d.LastUpdated.IsZero() {
+				t.Fatalf("seeded task %s has no last_updated", id)
+			}
+			seeded[id] = d.LastUpdated
+		}
+
 		active, err := tasks.ListActiveByWorkpool(ctx, poolID)
 		if err != nil {
 			t.Fatalf("ListActiveByWorkpool: %v", err)
@@ -323,11 +337,15 @@ func TestAdapterRoundTrips(t *testing.T) {
 				t.Fatal(err)
 			}
 			var after struct {
-				Status         string `firestore:"status"`
-				OwningWorkerID string `firestore:"owning_worker_id"`
-				FailureReason  string `firestore:"failure_reason"`
+				Status         string    `firestore:"status"`
+				OwningWorkerID string    `firestore:"owning_worker_id"`
+				FailureReason  string    `firestore:"failure_reason"`
+				LastUpdated    time.Time `firestore:"last_updated"`
 			}
 			snap.DataTo(&after)
+			if tc.wantKilled && !after.LastUpdated.After(seeded[tc.id]) {
+				t.Errorf("%s: last_updated %v not advanced past %v (server timestamp invariant)", tc.name, after.LastUpdated, seeded[tc.id])
+			}
 			if after.Status != tc.wantStatus {
 				t.Errorf("%s: status: want %s, got %s", tc.name, tc.wantStatus, after.Status)
 			}
@@ -384,6 +402,14 @@ func TestAdapterRoundTrips(t *testing.T) {
 			t.Errorf("CountPending: want 1, got %d", count)
 		}
 
+		var claimedBefore fsTaskDoc
+		if snap, err := fs.Collection(monitor.CollectionTasks).Doc(claimedTask.TaskID).Get(ctx); err != nil {
+			t.Fatal(err)
+		} else {
+			snap.DataTo(&claimedBefore)
+		}
+		claimedSeeded := claimedBefore.LastUpdated
+
 		// Stale expectations (wrong status, or wrong owner) leave the task alone.
 		if reset, err := tasks.ResetToPending(ctx, claimedTask.TaskID, jobID, workerID, monitor.TaskStatusRunning); err != nil || reset {
 			t.Errorf("ResetToPending(wrong status): want (false, nil), got (%v, %v)", reset, err)
@@ -400,6 +426,9 @@ func TestAdapterRoundTrips(t *testing.T) {
 		}
 		var after fsTaskDoc
 		snap.DataTo(&after)
+		if !after.LastUpdated.After(claimedSeeded) {
+			t.Errorf("last_updated after ResetToPending: %v not advanced past %v", after.LastUpdated, claimedSeeded)
+		}
 		if after.Status != "pending" {
 			t.Errorf("status after ResetToPending: want pending, got %s", after.Status)
 		}
@@ -427,7 +456,7 @@ func TestAdapterRoundTrips(t *testing.T) {
 		summary := &monitor.JobSummary{
 			JobID:      jobID,
 			WorkpoolID: "pool-test",
-			State:     monitor.JobStatusPending,
+			State:      monitor.JobStatusPending,
 			Expiry:     time.Now().Add(24 * time.Hour),
 		}
 		if err := summaries.Create(ctx, summary); err != nil {
@@ -467,7 +496,7 @@ func TestAdapterRoundTrips(t *testing.T) {
 			JobID:      jobID,
 			WorkpoolID: "pool-test",
 			Timestamp:  time.Now(),
-			State:     monitor.JobStatusSuccess,
+			State:      monitor.JobStatusSuccess,
 		}
 		if err := summaries.SaveHistory(ctx, history); err != nil {
 			t.Fatalf("SaveHistory: %v", err)
@@ -669,7 +698,7 @@ func TestJobSummaryPollPublishesTerminationEvent(t *testing.T) {
 	if err := summaries.Create(ctx, &monitor.JobSummary{
 		JobID:      jobID,
 		WorkpoolID: poolID,
-		State:     monitor.JobStatusPending,
+		State:      monitor.JobStatusPending,
 		Expiry:     time.Now().Add(24 * time.Hour),
 	}); err != nil {
 		t.Fatalf("Create JobSummary: %v", err)

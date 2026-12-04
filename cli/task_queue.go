@@ -263,8 +263,13 @@ type Task struct {
 	// FoundPriorResult is true only when the worker adopted an existing
 	// task_summary.json (exit_code == 0) at ResultPath instead of running the task.
 	FoundPriorResult bool      `firestore:"found_prior_result" json:"found_prior_result,omitempty"`
-	LastUpdated      time.Time `firestore:"last_updated" json:"last_updated"`
-	Expiry           time.Time `firestore:"expiry" json:"expiry"`
+	// LastUpdated is always the Firestore server time of the last write to this
+	// document. Never set it from a client clock: leave it zero when writing a
+	// Task struct (the serverTimestamp tag fills it in), and write
+	// firestore.ServerTimestamp in any Update. See "last_updated invariant" in
+	// docs/design/datamodel.md.
+	LastUpdated time.Time `firestore:"last_updated,serverTimestamp" json:"last_updated"`
+	Expiry      time.Time `firestore:"expiry" json:"expiry"`
 }
 
 // Names of the summary files written under a job's / task's ResultPath.
@@ -449,7 +454,7 @@ func (q *FirestoreTaskQueue) ClaimTask(ctx context.Context, jobID string, worker
 				}
 				t.Status = StatusClaimed
 				t.OwningWorkerID = workerID
-				t.LastUpdated = time.Now()
+				t.LastUpdated = time.Time{} // zero: the serverTimestamp tag stamps it on Set
 				claimed = &t
 				return tx.Set(snap.Ref, t)
 			})
@@ -506,7 +511,7 @@ func ownedBy(workerID string) func(t *Task) error {
 // owning_worker_id when moving out of an active state (i.e. when newState is
 // not claimed/running/writing).
 func (q *FirestoreTaskQueue) UpdateState(ctx context.Context, taskID, workerID string, oldState string, newState string) error {
-	updates := []firestore.Update{{Path: "status", Value: newState}, {Path: "last_updated", Value: time.Now()}}
+	updates := []firestore.Update{{Path: "status", Value: newState}, {Path: "last_updated", Value: firestore.ServerTimestamp}}
 	if !IsActiveStatus(newState) {
 		updates = append(updates, firestore.Update{Path: "owning_worker_id", Value: ""})
 	}
@@ -524,7 +529,7 @@ func (q *FirestoreTaskQueue) RecordError(ctx context.Context, taskID, workerID s
 		{Path: "status", Value: StatusError},
 		{Path: "exit_code", Value: exitCode},
 		{Path: "owning_worker_id", Value: ""},
-		{Path: "last_updated", Value: time.Now()},
+		{Path: "last_updated", Value: firestore.ServerTimestamp},
 	})
 	if err != nil {
 		return err
@@ -547,7 +552,7 @@ func (q *FirestoreTaskQueue) RecordKilled(ctx context.Context, taskID, workerID 
 	oldState, jobID, err := q.updateTaskIf(ctx, taskID, check, []firestore.Update{
 		{Path: "status", Value: StatusKilled},
 		{Path: "owning_worker_id", Value: ""},
-		{Path: "last_updated", Value: time.Now()},
+		{Path: "last_updated", Value: firestore.ServerTimestamp},
 	})
 	if err != nil {
 		return err
@@ -560,6 +565,7 @@ func (q *FirestoreTaskQueue) RecordKilled(ctx context.Context, taskID, workerID 
 func (q *FirestoreTaskQueue) RecordResourceUsage(ctx context.Context, taskID, workerID string, ru *ResourceUsage) error {
 	_, _, err := q.updateTaskIf(ctx, taskID, ownedBy(workerID), []firestore.Update{
 		{Path: "resource_usage", Value: ru},
+		{Path: "last_updated", Value: firestore.ServerTimestamp},
 	})
 	return err
 }
@@ -572,7 +578,7 @@ func (q *FirestoreTaskQueue) RecordPriorResultSuccess(ctx context.Context, taskI
 		{Path: "status", Value: StatusSuccess},
 		{Path: "found_prior_result", Value: true},
 		{Path: "owning_worker_id", Value: ""},
-		{Path: "last_updated", Value: time.Now()},
+		{Path: "last_updated", Value: firestore.ServerTimestamp},
 	})
 	if err != nil {
 		return err
@@ -587,7 +593,7 @@ func (q *FirestoreTaskQueue) RecordFailed(ctx context.Context, taskID, workerID 
 		{Path: "status", Value: StatusFailed},
 		{Path: "owning_worker_id", Value: ""},
 		{Path: "failure_reason", Value: failureReason},
-		{Path: "last_updated", Value: time.Now()},
+		{Path: "last_updated", Value: firestore.ServerTimestamp},
 	})
 	if err != nil {
 		return err

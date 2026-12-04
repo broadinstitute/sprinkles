@@ -661,6 +661,7 @@ func (s *FirestoreTaskStore) ResetToPending(ctx context.Context, taskID, jobID, 
 		return tx.Update(ref, []firestore.Update{
 			{Path: "status", Value: string(TaskStatusPending)},
 			{Path: "owning_worker_id", Value: ""},
+			{Path: "last_updated", Value: firestore.ServerTimestamp},
 		})
 	})
 	if err != nil || !reset {
@@ -730,7 +731,7 @@ func (s *FirestoreTaskStore) KillIfActive(ctx context.Context, taskID, reason st
 			{Path: "status", Value: "killed"},
 			{Path: "owning_worker_id", Value: ""},
 			{Path: "failure_reason", Value: reason},
-			{Path: "last_updated", Value: time.Now()},
+			{Path: "last_updated", Value: firestore.ServerTimestamp},
 		})
 	})
 	if err != nil || !killed {

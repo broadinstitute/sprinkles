@@ -74,8 +74,17 @@ One document per task. The document ID is the `task_id`. Tasks submitted through
 | `exit_code`                  | int              | Process exit code; populated when `status` is `error`                                                                                                       |
 | `resource_usage`             | ResourceUsage    | Summary of resources consumed by this task's container; written by the worker after the container exits (best-effort; absent if collection failed)          |
 | `found_prior_result`         | bool             | True only if the worker did not run the task because `<result_path>/task_summary.json` already existed with `exit_code` 0 (see below)                       |
-| `last_updated`               | timestamp        | Updated on every status transition; used by tooling to detect stale documents                                                                               |
+| `last_updated`               | timestamp        | Firestore **server** time of the most recent write to this document. Always populated; see [`last_updated` invariant](#tasks-last-updated-invariant) |
 | `expiry`                     | timestamp        | When this document may be garbage-collected (set 7 days out at submission time)                                                                             |
+
+<a id="tasks-last-updated-invariant"></a>
+
+**`last_updated` invariant.** Every write to a Task document — creation or update, by any component (API server, worker, monitor, CLI, tooling) — must set `last_updated` to the Firestore server timestamp, never a client clock. This is enforced by convention, so new code that writes tasks must follow it:
+
+- *Struct writes* (`Create`/`Set` of a `Task`): leave `Task.LastUpdated` zero. Its `serverTimestamp` tag makes Firestore fill it in. A non-zero value is not saved, so a read-modify-write (e.g. `ClaimTask`) must zero it before writing.
+- *Field updates* (`Update`): include `{Path: "last_updated", Value: firestore.ServerTimestamp}` in the same write — including writes that don't change `status`, such as resource-usage or `expiry` updates.
+
+Why it matters: anything that detects changes by querying `last_updated > watermark` (the dashboard's `updated_after` filter, and any incremental cache of task state) silently misses a task that was written without it, or written with a skewed client clock. A task with a missing or zero `last_updated` would never be seen as changed. Server timestamps are a single clock, assigned at commit time, which removes cross-worker clock skew and the gap between taking a timestamp and committing. Consumers should still re-read a small overlap before their watermark, because commits can become visible slightly out of order.
 
 **FileToLocalize** (embedded object):
 
