@@ -2,9 +2,11 @@ package sprinkles
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -70,13 +72,13 @@ func TestUploadResults_Patterns(t *testing.T) {
 
 	upload := func(include, exclude []string) map[string][]byte {
 		tc := newMockTransferClient()
-		require.NoError(t, uploadResults(context.Background(), tc, paths, "gs://b/r", "gs://b/r/stdout.txt", include, exclude))
+		_, err := uploadResults(context.Background(), tc, paths, "gs://b/r", include, exclude)
+		require.NoError(t, err)
 		return tc.files
 	}
 
 	t.Run("defaults upload everything except localized files", func(t *testing.T) {
 		got := upload(nil, nil)
-		require.Contains(t, got, "gs://b/r/stdout.txt")
 		require.Contains(t, got, "gs://b/r/result.csv")
 		require.Contains(t, got, "gs://b/r/src/lib.py")
 		require.Contains(t, got, "gs://b/r/src/__pycache__/l.pyc")
@@ -84,9 +86,8 @@ func TestUploadResults_Patterns(t *testing.T) {
 		require.NotContains(t, got, "gs://b/r/code.tar")
 	})
 
-	t.Run("exclude drops matching files but always keeps the log", func(t *testing.T) {
+	t.Run("exclude drops matching files", func(t *testing.T) {
 		got := upload(nil, []string{"src/**", "**/*.py"})
-		require.Contains(t, got, "gs://b/r/stdout.txt")
 		require.Contains(t, got, "gs://b/r/result.csv")
 		require.Contains(t, got, "gs://b/r/nested/out.txt")
 		require.NotContains(t, got, "gs://b/r/src/lib.py")
@@ -97,6 +98,41 @@ func TestUploadResults_Patterns(t *testing.T) {
 		got := upload([]string{"*.csv"}, nil)
 		require.Contains(t, got, "gs://b/r/result.csv")
 		require.NotContains(t, got, "gs://b/r/nested/out.txt")
-		require.Contains(t, got, "gs://b/r/stdout.txt")
 	})
+
+	t.Run("stats account for every file scanned", func(t *testing.T) {
+		tc := newMockTransferClient()
+		stats, err := uploadResults(context.Background(), tc, paths, "gs://b/r", nil, []string{"src/**"})
+		require.NoError(t, err)
+		require.Equal(t, 5, stats.filesScanned)
+		require.Equal(t, 2, stats.filesUploaded) // result.csv, nested/out.txt
+		require.Equal(t, int64(len("r")+len("o")), stats.bytesUploaded)
+		require.Equal(t, 1, stats.skippedLocalized) // code.tar
+		require.Equal(t, 2, stats.skippedByPatterns)
+		require.Equal(t, stats.filesScanned, stats.filesUploaded+stats.skippedLocalized+stats.skippedByPatterns)
+		require.Equal(t, 4, stats.dirsScanned) // work, src, src/__pycache__, nested
+		require.GreaterOrEqual(t, stats.scanDuration, time.Duration(0))
+	})
+}
+
+func TestUploadStatsSummary(t *testing.T) {
+	s := &uploadStats{
+		dirsScanned: 842, filesScanned: 12431, filesUploaded: 3, bytesUploaded: 14*1024*1024 + 200*1024,
+		skippedLocalized: 2, skippedByPatterns: 12426,
+		scanDuration: 1234 * time.Millisecond, uploadDuration: 1900 * time.Millisecond,
+	}
+	require.Equal(t, `
+--- Results upload ---
+Scanned 12431 files in 842 directories (1.2s)
+Uploaded 3 files, 14.2 MiB (1.9s)
+Skipped 12428 files: 12426 excluded by the job's result patterns, 2 were input files provided with the job
+`, s.summary(nil))
+
+	one := &uploadStats{dirsScanned: 1, filesScanned: 1, filesUploaded: 1, bytesUploaded: 5}
+	require.Equal(t, `
+--- Results upload ---
+Scanned 1 file in 1 directory (0s)
+Uploaded 1 file, 5 B (0s)
+`, one.summary(nil))
+	require.Contains(t, one.summary(errors.New("boom")), "Upload of results FAILED: boom")
 }

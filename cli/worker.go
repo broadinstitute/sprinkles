@@ -541,9 +541,24 @@ func executeTaskBody(ctx context.Context, cfg *WorkerLoopConfig, t *Task) error 
 			tel.Close()
 			return fmt.Errorf("marking task %s writing: %w", t.TaskID, err)
 		}
-		uploadResultsErr = uploadResults(ctx, cfg.TransferClient, paths, t.ResultPath, t.LogPath, t.ResultIncludePatterns, t.ResultExcludePatterns)
+		stats, err := uploadResults(ctx, cfg.TransferClient, paths, t.ResultPath, t.ResultIncludePatterns, t.ResultExcludePatterns)
+		uploadResultsErr = err
+		// Record the outcome in the log, then upload the log after all other outputs so it
+		// includes this summary -- even (especially) when the upload failed.
+		summary := stats.summary(err)
+		log.Printf("Task %s: %s", t.TaskID, strings.TrimSpace(summary))
+		if err := tel.WriteOutput(summary); err != nil {
+			log.Printf("Task %s: writing upload summary to log: %v", t.TaskID, err)
+		}
+		if err := tel.Flush(); err != nil {
+			log.Printf("Task %s: flushing log: %v", t.TaskID, err)
+		}
+		if err := uploadLog(ctx, cfg.TransferClient, paths, t.LogPath); err != nil && uploadResultsErr == nil {
+			uploadResultsErr = err
+		}
 		// task_summary.json goes last so its presence means every other output
-		// uploaded. Only written when the command actually ran to an exit code.
+		// (including the log) uploaded. Only written when the command actually ran
+		// to an exit code.
 		if uploadResultsErr == nil {
 			if exitCode, ok := taskExitCode(dockerExecErr); ok {
 				uploadResultsErr = uploadTaskSummary(ctx, cfg.TransferClient, paths, t.ResultPath, exitCode)
@@ -552,8 +567,9 @@ func executeTaskBody(ctx context.Context, cfg *WorkerLoopConfig, t *Task) error 
 	}
 	log.Printf("Task %s: Uploaded results", t.TaskID)
 	closeErr := tel.Close()
+	cleanupStart := time.Now()
 	cleanupErr := cleanupWorkDir(paths)
-	log.Printf("Task %s: Cleaned up workdir %s", t.TaskID, paths.workDir)
+	log.Printf("Task %s: Cleaned up workdir %s in %s", t.TaskID, paths.workDir, formatDuration(time.Since(cleanupStart)))
 	if killed {
 		_ = mergeErrors(flushErr, closeErr, cleanupErr)
 		return ErrTaskKilled
@@ -815,26 +831,29 @@ type TaskPaths struct {
 	localizedFiles []string
 }
 
-// uploadResults uploads the log, then every file under the work dir that was not
-// localized and that passes the include/exclude patterns (see ShouldUploadResult).
-func uploadResults(ctx context.Context, tc TransferClient, paths *TaskPaths, resultPath, logPath string, include, exclude []string) error {
-	if err := tc.uploadFile(ctx, paths.logPath, logPath); err != nil {
-		return fmt.Errorf("uploading log: %w", err)
-	}
-
+// uploadResults uploads every file under the work dir that was not localized and
+// that passes the include/exclude patterns (see ShouldUploadResult), returning
+// statistics about what it scanned, skipped and uploaded. The log is uploaded
+// separately (see uploadLog) so that it can include these statistics.
+func uploadResults(ctx context.Context, tc TransferClient, paths *TaskPaths, resultPath string, include, exclude []string) (*uploadStats, error) {
 	localized := make(map[string]struct{}, len(paths.localizedFiles))
 	for _, p := range paths.localizedFiles {
 		localized[p] = struct{}{}
 	}
 
-	return filepath.WalkDir(paths.taskWorkDir, func(localPath string, d fs.DirEntry, err error) error {
+	stats := &uploadStats{}
+	walkStart := time.Now()
+	err := filepath.WalkDir(paths.taskWorkDir, func(localPath string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
+			stats.dirsScanned++
 			return nil
 		}
+		stats.filesScanned++
 		if _, skip := localized[localPath]; skip {
+			stats.skippedLocalized++
 			return nil
 		}
 		relPath, err := filepath.Rel(paths.taskWorkDir, localPath)
@@ -842,13 +861,36 @@ func uploadResults(ctx context.Context, tc TransferClient, paths *TaskPaths, res
 			return err
 		}
 		if !ShouldUploadResult(filepath.ToSlash(relPath), include, exclude) {
+			stats.skippedByPatterns++
 			return nil
 		}
 		// relPath is a raw object-key suffix (a file name may contain '#',
 		// '%', spaces, ...), so it is percent-encoded onto resultPath.
 		destGCSPath := gcsurl.Join(resultPath, filepath.ToSlash(relPath))
-		return tc.uploadFile(ctx, localPath, destGCSPath)
+		uploadStart := time.Now()
+		uploadErr := tc.uploadFile(ctx, localPath, destGCSPath)
+		stats.uploadDuration += time.Since(uploadStart)
+		if uploadErr != nil {
+			return uploadErr
+		}
+		stats.filesUploaded++
+		if info, err := d.Info(); err == nil {
+			stats.bytesUploaded += info.Size()
+		}
+		return nil
 	})
+	// The walk includes the uploads, so what remains is scanning.
+	stats.scanDuration = time.Since(walkStart) - stats.uploadDuration
+	return stats, err
+}
+
+// uploadLog uploads the task's log file. It is done after everything else so
+// that the log can include the upload summary.
+func uploadLog(ctx context.Context, tc TransferClient, paths *TaskPaths, logPath string) error {
+	if err := tc.uploadFile(ctx, paths.logPath, logPath); err != nil {
+		return fmt.Errorf("uploading log: %w", err)
+	}
+	return nil
 }
 
 // taskExitCode extracts the process exit code from the error returned by the

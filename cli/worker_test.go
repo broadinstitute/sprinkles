@@ -183,7 +183,8 @@ func (r *recordingDockerCommand) run(_ context.Context, imageName string, comman
 // --- mockTransferClient ---
 
 type mockTransferClient struct {
-	files map[string][]byte
+	files   map[string][]byte
+	uploads []string // destination of each upload, in order
 }
 
 func newMockTransferClient() *mockTransferClient {
@@ -196,6 +197,7 @@ func (m *mockTransferClient) uploadFile(_ context.Context, localPath, destPath s
 		return fmt.Errorf("mockTransferClient upload: %w", err)
 	}
 	m.files[destPath] = data
+	m.uploads = append(m.uploads, destPath)
 	return nil
 }
 
@@ -283,6 +285,16 @@ func TestWorkerMainLoop_SingleTaskSuccess(t *testing.T) {
 	log := string(tc.files["gs://test-bucket/logs/t1"])
 	require.Contains(t, log, "ubuntu:latest")
 	require.Contains(t, log, "echo hello")
+
+	// The log carries a summary of the results upload at its end, and is uploaded after
+	// every other output (only task_summary.json follows it).
+	require.Contains(t, log, "--- Results upload ---")
+	require.Contains(t, log, "Uploaded 0 files, 0 B")
+	require.Greater(t, strings.Index(log, "--- Results upload ---"), strings.Index(log, "echo hello"))
+	require.Equal(t, []string{
+		"gs://test-bucket/logs/t1",
+		"gs://test-bucket/results/t1/" + TaskSummaryFile,
+	}, tc.uploads)
 }
 
 func TestWorkerMainLoop_TaskExecutionFailure(t *testing.T) {
