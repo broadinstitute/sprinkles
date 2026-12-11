@@ -253,6 +253,12 @@ type Task struct {
 	// because Firestore caps a document at 1 MiB.
 	FilesToLocalizeManifest string           `firestore:"files_to_localize_manifest" json:"files_to_localize_manifest,omitempty"`
 	FilesToLocalize         []FileToLocalize `firestore:"files_to_localize" json:"files_to_localize,omitempty"`
+	// ResultIncludePatterns and ResultExcludePatterns select which files under the work dir
+	// are uploaded to ResultPath after the command exits (see ShouldUploadResult). They are
+	// copied onto each task at submission, resolved from the job-level defaults, because a
+	// worker only sees the task. Empty include means DefaultResultIncludePatterns.
+	ResultIncludePatterns []string `firestore:"result_include_patterns" json:"result_include_patterns,omitempty"`
+	ResultExcludePatterns []string `firestore:"result_exclude_patterns" json:"result_exclude_patterns,omitempty"`
 	// Env is set in the task's container (or process, when the worker runs with --no-docker).
 	Env            []EnvVar       `firestore:"env" json:"env,omitempty"`
 	Labels         []Label        `firestore:"labels" json:"labels"`

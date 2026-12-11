@@ -541,7 +541,7 @@ func executeTaskBody(ctx context.Context, cfg *WorkerLoopConfig, t *Task) error 
 			tel.Close()
 			return fmt.Errorf("marking task %s writing: %w", t.TaskID, err)
 		}
-		uploadResultsErr = uploadResults(ctx, cfg.TransferClient, paths, t.ResultPath, t.LogPath)
+		uploadResultsErr = uploadResults(ctx, cfg.TransferClient, paths, t.ResultPath, t.LogPath, t.ResultIncludePatterns, t.ResultExcludePatterns)
 		// task_summary.json goes last so its presence means every other output
 		// uploaded. Only written when the command actually ran to an exit code.
 		if uploadResultsErr == nil {
@@ -815,7 +815,9 @@ type TaskPaths struct {
 	localizedFiles []string
 }
 
-func uploadResults(ctx context.Context, tc TransferClient, paths *TaskPaths, resultPath, logPath string) error {
+// uploadResults uploads the log, then every file under the work dir that was not
+// localized and that passes the include/exclude patterns (see ShouldUploadResult).
+func uploadResults(ctx context.Context, tc TransferClient, paths *TaskPaths, resultPath, logPath string, include, exclude []string) error {
 	if err := tc.uploadFile(ctx, paths.logPath, logPath); err != nil {
 		return fmt.Errorf("uploading log: %w", err)
 	}
@@ -838,6 +840,9 @@ func uploadResults(ctx context.Context, tc TransferClient, paths *TaskPaths, res
 		relPath, err := filepath.Rel(paths.taskWorkDir, localPath)
 		if err != nil {
 			return err
+		}
+		if !ShouldUploadResult(filepath.ToSlash(relPath), include, exclude) {
+			return nil
 		}
 		// relPath is a raw object-key suffix (a file name may contain '#',
 		// '%', spaces, ...), so it is percent-encoded onto resultPath.

@@ -67,6 +67,8 @@ One document per task. The document ID is the `task_id`. Tasks submitted through
 | `log_path`                   | string           | GCS path where the command's stdout/stderr is uploaded after the command completes                                                                          |
 | `files_to_localize`          | []FileToLocalize | Files to download from GCS into the working directory before the command runs. Mutually exclusive with `files_to_localize_manifest`.                        |
 | `files_to_localize_manifest` | string           | GCS path of a manifest file listing files to localize; used instead of inline `files_to_localize` when the file list is too large to embed in the document. |
+| `result_include_patterns`    | []string         | Doublestar globs, relative to the working directory, of files to upload to `result_path` after the command completes. Empty means `["**/*"]` (everything). |
+| `result_exclude_patterns`    | []string         | Globs of files not to upload, even if they match an include pattern. Exclude wins. |
 | `env`                        | []EnvVar         | Environment variables set for the command; omitted when empty. Overrides variables of the same name from the image (or the worker, with `--no-docker`).     |
 | `labels`                     | []Label          | User-defined key/value pairs passed to the task at submission time                                                                                          |
 | `owning_worker_id`           | string           | ID of the worker that has claimed this task; empty when not claimed                                                                                         |

@@ -7,6 +7,7 @@ require (
 	cloud.google.com/go/firestore v1.21.0
 	cloud.google.com/go/pubsub/v2 v2.0.0
 	cloud.google.com/go/storage v1.62.3
+	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/cbroglie/mustache v1.4.0
 	github.com/google/uuid v1.6.0
 	github.com/stretchr/testify v1.11.1

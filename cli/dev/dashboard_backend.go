@@ -927,6 +927,10 @@ type submitTaskRequest struct {
 	// Env is set in this task's container. Names must be unique and match
 	// [A-Za-z_][A-Za-z0-9_]*.
 	Env []sprinkles.EnvVar `json:"env,omitempty"`
+	// ResultIncludePatterns / ResultExcludePatterns override the job-level
+	// patterns for this task (each independently). See sprinkles.ShouldUploadResult.
+	ResultIncludePatterns []string `json:"resultIncludePatterns,omitempty"`
+	ResultExcludePatterns []string `json:"resultExcludePatterns,omitempty"`
 }
 
 // submitJobRequest mirrors openapi's SubmitJobBody schema.
@@ -943,6 +947,12 @@ type submitJobRequest struct {
 	Tasks                   []submitTaskRequest `json:"tasks"`
 	Workpool                WorkpoolSpec        `json:"workpool"`
 	ResultPath              string              `json:"resultPath,omitempty"`
+	// ResultIncludePatterns / ResultExcludePatterns are doublestar globs, relative
+	// to the task work dir, selecting which files are uploaded to the task's result
+	// path once its command exits. They default to ["**/*"] and [] (upload
+	// everything) and are copied onto each task, where a task's own values win.
+	ResultIncludePatterns []string `json:"resultIncludePatterns,omitempty"`
+	ResultExcludePatterns []string `json:"resultExcludePatterns,omitempty"`
 }
 
 // submitJobResponse mirrors openapi's SubmitJobResponse schema.
@@ -1119,6 +1129,18 @@ func validateSubmitGCSURLs(req *submitJobRequest) string {
 	return ""
 }
 
+// validateResultPatterns returns a message for the first malformed result
+// pattern, or "" if all are valid. prefix scopes the message (e.g. "task 3: ").
+func validateResultPatterns(prefix string, include, exclude []string) string {
+	if err := sprinkles.ValidateResultPatterns(include); err != nil {
+		return fmt.Sprintf("%s'resultIncludePatterns': %v", prefix, err)
+	}
+	if err := sprinkles.ValidateResultPatterns(exclude); err != nil {
+		return fmt.Sprintf("%s'resultExcludePatterns': %v", prefix, err)
+	}
+	return ""
+}
+
 func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -1153,6 +1175,10 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", msg)
 		return
 	}
+	if msg := validateResultPatterns("", req.ResultIncludePatterns, req.ResultExcludePatterns); msg != "" {
+		writeError(w, http.StatusBadRequest, "BAD_REQUEST", msg)
+		return
+	}
 	for i, t := range req.Tasks {
 		if t.Image == "" {
 			writeError(w, http.StatusBadRequest, "BAD_REQUEST", "each task requires 'image'")
@@ -1164,6 +1190,10 @@ func (s *dashboardServer) handleSubmitJob(w http.ResponseWriter, r *http.Request
 		}
 		if t.FilesToLocalizeManifest != "" && req.FilesToLocalizeManifest != "" {
 			writeError(w, http.StatusBadRequest, "BAD_REQUEST", fmt.Sprintf("task %d: 'filesToLocalizeManifest' cannot be set on both the job and a task", i))
+			return
+		}
+		if msg := validateResultPatterns(fmt.Sprintf("task %d: ", i), t.ResultIncludePatterns, t.ResultExcludePatterns); msg != "" {
+			writeError(w, http.StatusBadRequest, "BAD_REQUEST", msg)
 			return
 		}
 		if msg := validateTaskEnv(t.Env); msg != "" {
@@ -1477,6 +1507,24 @@ func taskIDFor(jobID string, index int) string {
 	return uuid.NewSHA1(taskIDNamespace, fmt.Appendf(nil, "%s/%d", jobID, index)).String()
 }
 
+// resolveResultPatterns returns the result upload patterns stored on a task. A
+// task's own patterns win over the job-level ones, each independently (a
+// non-nil empty list is an explicit override); workers only see the task, so
+// the resolved values are stored on it. Include defaults to everything.
+func resolveResultPatterns(req *submitJobRequest, t submitTaskRequest) (include, exclude []string) {
+	include, exclude = req.ResultIncludePatterns, req.ResultExcludePatterns
+	if t.ResultIncludePatterns != nil {
+		include = t.ResultIncludePatterns
+	}
+	if t.ResultExcludePatterns != nil {
+		exclude = t.ResultExcludePatterns
+	}
+	if len(include) == 0 {
+		include = sprinkles.DefaultResultIncludePatterns
+	}
+	return include, exclude
+}
+
 // writeTasks creates the tasks of job with the given indices into req.Tasks.
 // It uses a BulkWriter rather than one transaction, so a job's size isn't
 // limited by Firestore's commit size limit; as a result a failure can leave
@@ -1499,6 +1547,7 @@ func (s *dashboardServer) writeTasks(ctx context.Context, job *sprinkles.Job, re
 		if manifest == "" {
 			manifest = req.FilesToLocalizeManifest
 		}
+		include, exclude := resolveResultPatterns(req, t)
 		task := sprinkles.Task{
 			JobID:                   job.JobID,
 			TaskID:                  taskIDFor(job.JobID, i),
@@ -1509,6 +1558,8 @@ func (s *dashboardServer) writeTasks(ctx context.Context, job *sprinkles.Job, re
 			DockerImage:             t.Image,
 			FilesToLocalize:         filesToLocalize,
 			FilesToLocalizeManifest: manifest,
+			ResultIncludePatterns:   include,
+			ResultExcludePatterns:   exclude,
 			Env:                     t.Env,
 			Labels:                  job.Labels,
 			ResultPath:              resultPath,

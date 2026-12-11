@@ -102,6 +102,31 @@ components:
             manifest is a 400. The file is not checked at submission; a missing or
             malformed manifest fails the task when a worker runs it.
 
+        resultIncludePatterns:
+          type: array
+          description: |-
+            Glob patterns (doublestar syntax: `*` within a path segment, `**` across
+            directories) selecting which files under the task's work dir are uploaded to
+            its result path once the command exits. Paths are relative to the work dir
+            and slash-separated. A file is uploaded if it matches at least one include
+            pattern and no exclude pattern. Defaults to `["**/*"]` (everything). Copied
+            onto every task that doesn't set its own `resultIncludePatterns`; persisted
+            as `Task.ResultIncludePatterns`. Files the worker localized are never
+            uploaded, and the log and summary files are not filtered. A malformed
+            pattern is a 400.
+          items:
+            type: string
+        resultExcludePatterns:
+          type: array
+          description: |-
+            Glob patterns for files that are not uploaded, even if they match an include
+            pattern (e.g. `["**/*.py", "**/__pycache__/**"]` to skip source files
+            extracted from a localized archive). Defaults to `[]`. Copied onto every
+            task that doesn't set its own `resultExcludePatterns`; persisted as
+            `Task.ResultExcludePatterns`.
+          items:
+            type: string
+
         labels:
           type: array
           description: |
@@ -435,6 +460,20 @@ components:
             from the image or the worker.
           items:
             $ref: "#/components/schemas/EnvVar"
+        resultIncludePatterns:
+          type: array
+          description: |-
+            Overrides the job-level `resultIncludePatterns` for this task (see there).
+            Omit to inherit the job's value; `[]` falls back to the default `["**/*"]`.
+          items:
+            type: string
+        resultExcludePatterns:
+          type: array
+          description: |-
+            Overrides the job-level `resultExcludePatterns` for this task. Omit to
+            inherit the job's value; `[]` explicitly excludes nothing.
+          items:
+            type: string
 
     EnvVar:
       type: object
